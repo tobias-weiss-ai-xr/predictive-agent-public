@@ -16,9 +16,9 @@ import threading
 import time
 from dataclasses import asdict, is_dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
-from predictive_agent import config, main
+from predictive_agent import config, log_surfaces, main
 
 logger = logging.getLogger(__name__)
 from predictive_agent.benchmark import run_benchmark, scenarios_from_backtester
@@ -219,6 +219,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_response(self._policy_health())
         elif path == "/policy/stats":
             self._send_response(self._policy_stats())
+        elif path.startswith("/trace/"):
+            self._send_response(self._trace_get(path))
         else:
             self._send_response({"error": "Not Found"}, status=404)
 
@@ -1081,6 +1083,18 @@ class RequestHandler(BaseHTTPRequestHandler):
         if engine is None:
             return {"status": "disabled", "message": "OPA integration not enabled"}
         return engine.get_stats()
+
+    def _trace_get(self, path: str):
+        """GET /trace/<pod_key> — the P5 decision-surface events for one pod.
+
+        Replays the in-process ring buffer (cognitive + contextual events
+        recorded by the reconcile loop) newest first, so a post-hoc audit can
+        reconstruct what the agent did, why, and on what state. An unknown pod
+        returns 200 with an empty event list: the buffer is bounded and
+        in-process, so absence is not an error condition.
+        """
+        pod_key = unquote(path[len("/trace/"):])
+        return {"pod_key": pod_key, "events": log_surfaces.trace(pod_key)}
 
     def _current_feed(self):
         """Resolve the AlertFeed, preferring the live module attribute.

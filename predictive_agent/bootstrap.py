@@ -168,6 +168,14 @@ def initialize_components(runtime: str, hooks: BootstrapHooks) -> ComponentSet:
     notifier = hooks.create_notifier()
     logger.info("Notification manager initialized")
 
+    # P6 round-trip: attach the operator channel to the remediator so review
+    # deferrals reach the alert room with their review id/signature (approval
+    # is then a single POST /review). Best effort - a missing channel is fine.
+    try:
+        remediation_manager.notifier = notifier
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Review notifications not wired: %s", e)
+
     # ─── Initialize knowledge graph integration ────────────────────────
     kg_client = hooks.get_kg_client()
     if kg_client and kg_client.health():

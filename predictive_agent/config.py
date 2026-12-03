@@ -2,6 +2,7 @@
 
 import json
 import os
+from typing import Optional
 
 # ─── Core ────────────────────────────────────────────────────────────────────
 OPERATOR_NAME = os.environ.get("OPERATOR_NAME", "predictive-agent")
@@ -445,3 +446,63 @@ ALERT_FEED_RISK_BOOST = float(os.environ.get("ALERT_FEED_RISK_BOOST", "0.15"))
 CEPH_WATCH_ENABLED = os.environ.get("CEPH_WATCH_ENABLED", "false").lower() in (
     "true", "1", "yes"
 )
+# ─── Startup safety guard (P6 arming) ────────────────────────────────────
+# Destructive remediation action classes and the flag that arms them
+# (predictive_agent/actions/):
+#   node_gc.py     -> NodeDiskGCAction  (armed by NODE_GC_ENABLED)
+#   fix_image.py   -> FixImageAction    (armed by FIX_IMAGE_ENABLED)
+#   node_cordon.py -> NodeCordonAction  (no dedicated flag: it is registered
+#                                        with the manager whenever remediation
+#                                        itself is enabled)
+# Deliberately a hardcoded list with a comment instead of importing the action
+# classes: config.py must stay import-light and dependency-free.
+DESTRUCTIVE_ACTIONS: tuple = (
+    ("node_gc", "NODE_GC_ENABLED"),
+    ("fix_image", "FIX_IMAGE_ENABLED"),
+    ("node_cordon", "REMEDIATION_ENABLED"),
+)
+
+
+def _flag_enabled(name: str) -> bool:
+    """Read a module-level flag by name, coerced to bool.
+
+    Flags in this module are a mix of real booleans and raw env strings
+    (e.g. ``REMEDIATION_ENABLED``), so both spellings are honoured.
+    """
+    value = globals().get(name, False)
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return bool(value)
+
+
+def safety_warnings(
+    review_tier: Optional[str] = None, dry_run: Optional[bool] = None
+) -> list[str]:
+    """Human-readable warnings for an armed-but-unreviewed configuration (P6).
+
+    The operational contract of bounded autonomy: destructive remediation may
+    run unattended only with the review gate armed or dry-run on. Anything else
+    must be loud at startup — an operator must never silently boot with
+    destructive actions armed and review disabled.
+
+    Args:
+        review_tier: Effective REMEDIATION_REVIEW_TIER ("none" disables the
+            gate). Defaults to the configured value.
+        dry_run: Effective dry-run flag. Defaults to the configured value.
+
+    Returns:
+        Warnings (empty list when the configuration is safe to run).
+    """
+    warnings: list[str] = []
+    tier = (review_tier if review_tier is not None else REMEDIATION_REVIEW_TIER)
+    tier = str(tier or "none").strip().lower()
+    is_dry_run = _flag_enabled("REMEDIATION_DRY_RUN") if dry_run is None else bool(dry_run)
+
+    armed = [name for name, flag in DESTRUCTIVE_ACTIONS if _flag_enabled(flag)]
+    if armed and tier == "none" and not is_dry_run:
+        warnings.append(
+            f"destructive remediation ({'/'.join(armed)}) is enabled with "
+            "REMEDIATION_REVIEW_TIER=none and dry-run off - destructive "
+            "actions can execute without human approval"
+        )
+    return warnings

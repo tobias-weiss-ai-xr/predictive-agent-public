@@ -16,6 +16,7 @@ This module provides the core abstractions for autonomous self-healing:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -30,6 +31,7 @@ from predictive_agent.pomdp import FAILURE_COST, ActionAwareTransitionModel, Mar
 
 if TYPE_CHECKING:
     from predictive_agent.calibration import CalibrationMonitor
+    from predictive_agent.notifier import NotificationManager
     from predictive_agent.rl import QLearningPolicy
 
 logger = logging.getLogger(__name__)
@@ -325,6 +327,7 @@ class RemediationManager:
         review_tier: Optional[str] = None,
         review_ttl_s: Optional[float] = None,
         action_timeout_s: Optional[float] = None,
+        notifier: Optional[NotificationManager] = None,
     ):
         self.dry_run = dry_run
         self.risk_threshold = risk_threshold
@@ -393,6 +396,11 @@ class RemediationManager:
         self._review_seq = 0
         self._approved: dict = {}      # "ns/target/action" -> approved_at
         self.reviews_deferred = 0
+        # Optional operator channel (Matrix / email): when wired, every review
+        # deferral is pushed there with the review id and signature so an
+        # operator can approve from the alert channel (POST /review). ``None``
+        # keeps the gate fully local (log + queue only).
+        self.notifier: Optional[NotificationManager] = notifier
 
         # ── Closed-loop verification (verify-after-act) ────────────────────
         # Per-idempotency-key verification state: "pending" -> "verified" |
@@ -406,6 +414,13 @@ class RemediationManager:
         # Outcome alerts queued by verification/hold/revert/canary events; the
         # reconcile loop drains them to the notifier (per-pod cooldowns).
         self.outcome_alerts: list = []
+        # P6 arming guard: never boot silently with destructive actions armed
+        # and the review gate disabled (dry-run off). Purely advisory — it
+        # logs, it never changes behaviour.
+        for _warning in config.safety_warnings(
+            review_tier=self.review_tier, dry_run=self.dry_run
+        ):
+            logger.warning("[safety] %s", _warning)
 
     def register_action(self, action: RemediationAction) -> None:
         """Register a remediation action."""
@@ -1358,7 +1373,53 @@ class RemediationManager:
         record_remediation_metric(action.name, RemediationOutcome.REVIEW_REQUIRED)
         self.audit_trail.append(result)
         self._add_to_remediation_log(result, namespace)
+        # Round-trip the deferral to the operator channel: the alert carries
+        # the review id + signature so approval is a single POST /review away.
+        self._notify_review_required(rid, sig, tier, action, target, namespace, risk_score)
         return result
+
+    def _notify_review_required(
+        self,
+        rid: str,
+        sig: str,
+        tier: str,
+        action,
+        target: str,
+        namespace: str,
+        risk_score: float,
+    ) -> None:
+        """Push a review deferral to the operator channel (Matrix round-trip).
+
+        Best effort by contract: a notify failure (unreachable webhook,
+        misconfigured channel, ...) is logged and swallowed — it must never
+        break the gate, which has already queued the review. No-op when no
+        notifier is wired (``self.notifier is None``).
+        """
+        notifier = getattr(self, "notifier", None)
+        if notifier is None:
+            return
+        details = json.dumps(
+            {
+                "review_id": rid,
+                "signature": sig,
+                "tier": tier,
+                "risk_score": round(float(risk_score), 4),
+                "approve": f"POST /review id={rid}",
+            }
+        )
+        try:
+            notifier.notify(
+                alert_type="review_required",
+                pod_name=f"{namespace}/{target}",
+                risk_score=risk_score,
+                action_taken=action.name,
+                details=details,
+            )
+        except Exception as e:  # noqa: BLE001 - never break the review gate
+            logger.warning(
+                "[review] could not notify operator channel for %s (%s): %s",
+                rid, sig, e,
+            )
 
     def approve_review(self, signature: str = "", review_id: str = "") -> Optional[dict]:
         """Approve a (namespace, target, action) signature (P6).
@@ -1393,7 +1454,48 @@ class RemediationManager:
             "valid for %ss)",
             sig, approved, self.review_ttl_s,
         )
+        # Close the alert in the operator channel: the firing review_required
+        # incident is resolved so the room does not show a stale task.
+        if approved:
+            self._notify_review_resolved(sig, approved)
         return {"signature": sig, "released": approved}
+
+    def _notify_review_resolved(self, sig: str, released: int) -> None:
+        """Resolve the review alert in the operator channel after an approval.
+
+        Mirrors :meth:`_notify_review_required`: best effort, no-op without a
+        wired notifier, and never raises into the approval path.
+        """
+        notifier = getattr(self, "notifier", None)
+        if notifier is None:
+            return
+        item: dict = next(
+            (i for i in self.review_queue.values() if i.get("signature") == sig),
+            {},
+        )
+        namespace = item.get("namespace", "") or "-"
+        target = item.get("target", "") or "-"
+        details = json.dumps(
+            {
+                "review_id": item.get("id", ""),
+                "signature": sig,
+                "released": released,
+                "valid_for_s": self.review_ttl_s,
+            }
+        )
+        try:
+            notifier.notify(
+                alert_type="review_required",
+                pod_name=f"{namespace}/{target}",
+                risk_score=float(item.get("risk_score", 0.0) or 0.0),
+                action_taken=item.get("action", ""),
+                details=details,
+                status="resolved",
+            )
+        except Exception as e:  # noqa: BLE001 - never break the approval path
+            logger.warning(
+                "[review] could not resolve the operator alert for %s: %s", sig, e,
+            )
 
     def list_reviews(self, include_resolved: bool = False) -> list:
         """Pending (and optionally resolved) review items for GET /review."""
@@ -1916,8 +2018,16 @@ class RemediationManager:
         }
 
 
-def create_remediation_manager_from_config() -> RemediationManager:
-    """Create a RemediationManager configured from environment variables."""
+def create_remediation_manager_from_config(
+    notifier: Optional[NotificationManager] = None,
+) -> RemediationManager:
+    """Create a RemediationManager configured from environment variables.
+
+    Args:
+        notifier: Optional :class:`NotificationManager` used to push review
+            deferrals (P6) to the operator channel. ``None`` (default) keeps
+            the review gate local-only.
+    """
     enabled = os.environ.get("REMEDIATION_ENABLED", "false").lower() in ("true", "1", "yes")
     dry_run = os.environ.get("REMEDIATION_DRY_RUN", "true").lower() in ("true", "1", "yes")
 
@@ -1945,4 +2055,5 @@ def create_remediation_manager_from_config() -> RemediationManager:
         risk_threshold=float(os.environ.get("REMEDIATION_RISK_THRESHOLD", "0.7")),
         safety_policy=policy,
         dedup_window=int(os.environ.get("REMEDIATION_DEDUP_WINDOW", "300")),
+        notifier=notifier,
     )

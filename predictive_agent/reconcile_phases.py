@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from predictive_agent import config
+from predictive_agent import config, log_surfaces
 from predictive_agent.collector import container_restarted_recently, docker_status_signals
 from predictive_agent.pod_collection import kubectl_binary_missing
 from predictive_agent.self_health import DegradedCycleTracker, SelfHealthAlerter
@@ -425,6 +425,50 @@ def prepare_state_model(
 
 
 # ── Phase 3: per-pod evaluation loop ────────────────────────────────────────
+
+
+def _emit_decision_surfaces(
+    pod_key: str,
+    result: Any,
+    threshold: float,
+    action: str,
+    rationale: str,
+    markov_state: str,
+    tracker: Any,
+    restart_rate: float,
+    log_error_rate: float,
+) -> None:
+    """Emit the P5 audit events for one remediation decision (best-effort).
+
+    ``cog``/``risk_decision`` records WHY (score vs threshold, chosen action,
+    short rationale); ``ctx``/``decision_context`` records ON WHAT STATE (the
+    signals the decision consumed). Both go through
+    :func:`predictive_agent.log_surfaces.record`, so they land on the package
+    logger *and* in the ring buffer backing ``GET /trace/<pod_key>``. Every
+    failure is swallowed here — the audit trail must never break reconcile.
+    """
+    try:
+        log_surfaces.record(
+            pod_key, "cog", "risk_decision",
+            risk_score=float(getattr(result, "risk_score", 0.0)),
+            threshold=float(threshold),
+            action=action,
+            rationale_short=str(rationale)[:160],
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        log_surfaces.record(
+            pod_key, "ctx", "decision_context",
+            markov_state=markov_state,
+            memory_pct=float(getattr(tracker, "memory_pct", 0.0)),
+            cpu_pct=float(getattr(tracker, "cpu_pct", 0.0)),
+            kalman_memory_trend=float(getattr(tracker, "memory_trend", 0.0)),
+            restart_rate=float(restart_rate),
+            log_error_rate=float(log_error_rate),
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def evaluate_pods(
@@ -1060,6 +1104,24 @@ def evaluate_pods(
                             )
                     ctx.remediation_manager.outcome_alerts.clear()
 
+                # P5 audit surfaces — cognitive (why) + contextual (state)
+                # for the remediation decision just made. Best-effort: a
+                # logging failure must never break the reconcile loop.
+                _audit_action = "none"
+                _audit_rationale = "planner returned no action"
+                for _rem in results:
+                    _rem_action = getattr(_rem, "action", "none")
+                    if _rem_action and _rem_action != "none":
+                        _audit_action = _rem_action
+                        _audit_rationale = getattr(_rem, "message", "") or ""
+                        break
+                _emit_decision_surfaces(
+                    pod_key, result,
+                    getattr(ctx.predictor, "risk_threshold",
+                            config.REMEDIATION_RISK_THRESHOLD),
+                    _audit_action, _audit_rationale, markov_state, tracker,
+                    restart_rate, log_error_rate,
+                )
 
             # Auto-resolve (P0 lifecycle): a pod that previously fired a risk
             # alert and is now below the threshold closes the incident with a
@@ -1102,6 +1164,15 @@ def evaluate_pods(
                         )
                     except Exception:  # noqa: BLE001
                         pass
+                # P5 audit surfaces for the below-threshold decision (nothing
+                # to do / incident resolve path): action is "none" by design.
+                _emit_decision_surfaces(
+                    pod_key, result,
+                    getattr(ctx.predictor, "risk_threshold",
+                            config.REMEDIATION_RISK_THRESHOLD),
+                    "none", "risk below threshold — no action",
+                    markov_state, tracker, restart_rate, log_error_rate,
+                )
     # ─── Aggregated escalation notify (flood control) ───────────────────────
     # One remediation_exhausted summary per 600s window listing every pod that
     # escalated this cycle. An operator restart resets the (in-memory) futile

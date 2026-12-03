@@ -20,6 +20,7 @@ import time
 from bisect import bisect_left
 from collections import deque
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from typing import Optional
 
 from predictive_agent import config
@@ -89,6 +90,23 @@ class BacktestReport:
     true_negatives: int = 0
     ttf_errors: list = field(default_factory=list)
     calibration: dict = field(default_factory=dict)
+    # Operating decision threshold used for confusion-matrix classification.
+    # Kept on the report so consumers know which threshold the TP/FP/FN/PN
+    # counts (and precision/recall/F1) were computed at — a threshold change
+    # must not silently reinterpret an old report.
+    operating_threshold: float = 0.5
+    # Class-balanced precision/recall/F1 at the operating threshold. These are
+    # only meaningful once real failures have been observed (positive_samples
+    # > 0); when the positive class is starved they are pinned to 0.0 and
+    # validated_on_failures=False tells the consumer they are undefined.
+    precision: float = 0.0
+    recall: float = 0.0
+    f1: float = 0.0
+    # Class-weighted Brier: mean squared error with 1/n_pos for positives and
+    # 1/n_neg for negatives so a starvation of one class cannot inflate (or
+    # deflate) the score. Falls back to the raw brier_score when either class
+    # is empty (n_pos == 0 or n_neg == 0).
+    balanced_brier: float = 0.0
     # B4 honesty fields: the confusion matrix is only meaningful once real
     # failures have actually been observed. In a healthy cluster the positive
     # class is starved (0 TP / 0 FN in 10k pairs), which reads as "perfect
@@ -161,11 +179,24 @@ class Backtester:
         restart_count: int = 0,
         state: str = "HEALTHY",
         actual_ttf_minutes: Optional[float] = None,
+        timestamp: Optional[float] = None,
     ) -> None:
-        """Record the actual outcome for a pod."""
+        """Record the actual outcome for a pod.
+
+        Args:
+            pod_key: Pod the outcome belongs to.
+            actual_failure: Whether the pod actually failed.
+            restart_count: Number of container restarts observed.
+            state: Pod state at observation time.
+            actual_ttf_minutes: Actual time to failure (if known).
+            timestamp: Unix seconds for the outcome. Defaults to now; offline
+                replay (``evaluate_offline``) passes the recorded incident
+                time so the historical failure lands where it happened instead
+                of at replay time.
+        """
         record = OutcomeRecord(
             pod_key=pod_key,
-            timestamp=time.time(),
+            timestamp=time.time() if timestamp is None else float(timestamp),
             actual_failure=actual_failure,
             actual_ttf_minutes=actual_ttf_minutes,
             restart_count=restart_count,
@@ -177,7 +208,34 @@ class Backtester:
             self._outcomes = self._outcomes[-MAX_HISTORY_RECORDS:]
         self._append_to_file("outcome", record)
 
-    def evaluate(self, time_window: float = 3600) -> BacktestReport:
+    @staticmethod
+    def _parse_failed_at(value) -> float:
+        """Convert an incident ``failed_at`` value to unix seconds.
+
+        Accepts either a unix float (or numeric string) or an ISO-8601 string
+        (optionally with a timezone offset), so offline incident feeds can be
+        JSON-serialised without losing meaning.
+
+        Raises:
+            ValueError: when the value cannot be interpreted as a timestamp.
+        """
+        if isinstance(value, bool):  # bools are ints; do not accept them
+            raise ValueError(f"invalid failed_at timestamp: {value!r}")
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            stripped = value.strip()
+            try:
+                return float(stripped)
+            except ValueError:
+                pass
+            try:
+                return datetime.fromisoformat(stripped).timestamp()
+            except ValueError as e:
+                raise ValueError(f"invalid failed_at ISO-8601 timestamp: {value!r}") from e
+        raise ValueError(f"invalid failed_at timestamp: {value!r}")
+
+    def evaluate(self, time_window: float = 3600, threshold: float = 0.5) -> BacktestReport:
         """Evaluate prediction accuracy.
 
         Matches each prediction to the nearest outcome within time_window
@@ -185,13 +243,19 @@ class Backtester:
 
         Args:
             time_window: Maximum seconds between prediction and outcome to match.
+            threshold: Operating decision threshold used for ALL confusion-matrix
+                decisions (predicted positive iff ``risk_score >= threshold``).
+                Default 0.5 keeps existing callers unchanged; the chosen value is
+                stored on the report as ``operating_threshold``.
 
         Returns:
-            BacktestReport with Brier score, confusion matrix, and TTF errors.
+            BacktestReport with Brier score, confusion matrix, TTF errors,
+            precision/recall/F1, and (class-balanced) Brier.
         """
         report = BacktestReport(
             total_predictions=len(self._predictions),
             total_outcomes=len(self._outcomes),
+            operating_threshold=threshold,
         )
 
         if not self._predictions or not self._outcomes:
@@ -232,14 +296,24 @@ class Backtester:
         if not matched:
             return report
 
-        # Brier score: mean((predicted_prob - actual)^2)
+        # Brier score: mean((predicted_prob - actual)^2). The balanced variant
+        # weights each class by the inverse of its size (1/n_pos for positives,
+        # 1/n_neg for negatives) so a healthy cluster with a starved positive
+        # class cannot masquerade as near-perfect calibration.
         brier_sum = 0.0
+        pos_err_sum = 0.0  # squared errors over actual-positive pairs
+        neg_err_sum = 0.0  # squared errors over actual-negative pairs
         for pred, outcome in matched:
             actual = 1.0 if outcome.actual_failure else 0.0
-            brier_sum += (pred.risk_score - actual) ** 2
+            err_sq = (pred.risk_score - actual) ** 2
+            brier_sum += err_sq
+            if outcome.actual_failure:
+                pos_err_sum += err_sq
+            else:
+                neg_err_sum += err_sq
 
-            # Confusion matrix (threshold = 0.5)
-            predicted_positive = pred.risk_score >= 0.5
+            # Confusion matrix (at the operating threshold)
+            predicted_positive = pred.risk_score >= threshold
             actual_positive = outcome.actual_failure
 
             if predicted_positive and actual_positive:
@@ -271,6 +345,29 @@ class Backtester:
             report.positive_samples >= MIN_POSITIVE_SAMPLES_FOR_VALIDATION
         )
 
+        # Class-balanced precision/recall/F1 at the operating threshold. With a
+        # starved positive class (no real failures observed) these are undefined
+        # and pinned to 0.0; validated_on_failures=False already flags that.
+        if report.positive_samples > 0:
+            tp = report.true_positives
+            fn = report.false_negatives
+            fp = report.false_positives
+            report.recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+            report.precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+            if report.precision + report.recall > 0:
+                report.f1 = 2 * report.precision * report.recall / (report.precision + report.recall)
+        # else: precision/recall/f1 stay 0.0 (default).
+
+        # Balanced Brier: average of the per-class MSEs so positives and
+        # negatives contribute equally. Fall back to the raw Brier when either
+        # class is absent (there is no counterfactual to balance against).
+        n_pos = report.positive_samples
+        n_neg = report.matched_pairs - n_pos
+        if n_pos > 0 and n_neg > 0:
+            report.balanced_brier = (pos_err_sum / n_pos) + (neg_err_sum / n_neg)
+        else:
+            report.balanced_brier = report.brier_score
+
         # Calibration: group predictions into bins and check reliability
         bins = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
         calibration = {}
@@ -291,6 +388,58 @@ class Backtester:
         report.calibration = calibration
 
         return report
+
+    def evaluate_offline(
+        self,
+        incidents: list,
+        time_window: float = 3600,
+        threshold: float = 0.5,
+    ) -> BacktestReport:
+        """Validate the model against recorded historical incidents.
+
+        Replays past incidents as synthetic actual-failure outcomes so the
+        agent can be validated even when the live window produced zero
+        failures (the deceptive "perfect" healthy-cluster report). Each
+        incident is first recorded as an outcome (``actual_failure=True``,
+        ``actual_ttf_minutes=None`` when unknown) at its ``failed_at`` time,
+        then evaluation proceeds exactly like :meth:`evaluate` — a prediction
+        whose nearest recorded outcome is an incident within ``time_window``
+        counts as a genuine positive (TP iff ``risk_score >= threshold``,
+        else FN).
+
+        Contract for ``incidents`` — a JSON-serialisable list of dicts:
+            ``pod_key``: str — pod the incident happened to.
+            ``failed_at``: unix float seconds OR ISO-8601 string — when the
+                pod failed; used as the outcome timestamp so historical
+                incidents land where they happened, not at replay time.
+            ``state``: str, default "FAILED" — pod state at failure.
+            ``restart_count``: int, default 0 — restarts observed at failure.
+
+        Determinism is preserved: :meth:`evaluate`'s bisect-nearest matching
+        still decides which outcome a prediction pairs with, and each incident
+        is recorded atomically before evaluation runs.
+
+        Args:
+            incidents: The incident feed described above.
+            time_window: Forwarded to :meth:`evaluate` (matching window).
+            threshold: Forwarded to :meth:`evaluate` (operating threshold).
+
+        Returns:
+            A BacktestReport identical in shape to :meth:`evaluate`'s, with
+            TP/FN now able to come from the replayed incidents.
+        """
+        for incident in incidents:
+            pod_key = incident["pod_key"]
+            failed_at = self._parse_failed_at(incident["failed_at"])
+            self.record_outcome(
+                pod_key=pod_key,
+                actual_failure=True,
+                restart_count=incident.get("restart_count", 0),
+                state=incident.get("state", "FAILED"),
+                actual_ttf_minutes=None,  # unknown for offline replay
+                timestamp=failed_at,
+            )
+        return self.evaluate(time_window=time_window, threshold=threshold)
 
     def get_prediction_count(self) -> int:
         """Return number of recorded predictions."""

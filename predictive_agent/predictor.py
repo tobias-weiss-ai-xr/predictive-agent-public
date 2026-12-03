@@ -1,14 +1,51 @@
-"""Prediction engine combining Kalman trends, Markov state, and Bayesian risk."""
+"""Prediction engine combining Kalman trends, Markov state, and Bayesian risk.
+
+P7 self-healing prediction loop: ``Predictor.predict`` picks its analysis path
+deterministically (Kalman -> Markov -> Bayesian -> LLM) and never degrades
+silently.  Every path decision is visible on the returned
+:class:`PredictionResult` via ``path``, ``degraded`` and ``reroute_reason``.
+"""
 
 from dataclasses import dataclass
 from typing import Optional
 
 from predictive_agent.risk import calculate_risk
 
+# ── P7 self-healing prediction path ────────────────────────────────────────
+# Analysis stages, in the order they enrich a prediction. The default path
+# runs all three offline stages; the LLM stage lives outside the predictor
+# (predictive_agent/llm.py) and only triggers at high risk.
+DEFAULT_PREDICTION_PATH = "kalman+markov+bayesian"
+# Path used when the Kalman stage is dropped: Markov state transitions plus
+# the Bayesian scorer, no Kalman trend stage.
+KALMAN_FREE_PREDICTION_PATH = "markov+bayesian"
+
+# Confidence below which the Kalman trend stage is considered unstable (high
+# process noise / insufficient history) and gets rerouted away from. The value
+# is strict: a prediction at exactly KALMAN_MIN_CONFIDENCE is still trusted.
+KALMAN_MIN_CONFIDENCE = 0.3
+
+# Reroute reasons (joined with "+" when more than one applies).
+REROUTE_KALMAN_UNSTABLE = "kalman_unstable"
+REROUTE_LLM_UNAVAILABLE = "llm_unavailable"
+
 
 @dataclass
 class PredictionResult:
-    """Prediction result for a single pod."""
+    """Prediction result for a single pod.
+
+    Attributes:
+        path: Analysis path that produced this prediction, e.g.
+            ``"kalman+markov+bayesian"`` (default) or ``"markov+bayesian"``
+            after the Kalman stage was dropped.
+        degraded: True whenever the prediction ran on a reduced path (Kalman
+            unstable) and/or the optional LLM analysis was unavailable. Never
+            set without a matching ``reroute_reason``.
+        reroute_reason: Why the path was reduced, ``""`` when it was not.
+            One or more of ``"kalman_unstable"`` and ``"llm_unavailable"``
+            joined with ``"+"`` (deterministic order: kalman first).
+    """
+
     pod_key: str
     risk_score: float
     ttf_minutes: Optional[int]
@@ -20,6 +57,9 @@ class PredictionResult:
     cpu_pct: float
     anomaly_score: float = 0.0
     blast_radius: int = 0
+    path: str = DEFAULT_PREDICTION_PATH
+    degraded: bool = False
+    reroute_reason: str = ""
 
 
 class Predictor:
@@ -61,6 +101,8 @@ class Predictor:
         terminated: bool = False,
         terminated_reason: Optional[str] = None,
         pod_scheduled: bool = True,
+        *,
+        llm_available: bool = True,
     ) -> PredictionResult:
         """Predict pod health and time-to-failure.
 
@@ -88,9 +130,16 @@ class Predictor:
             terminated: Whether the container was terminated
             terminated_reason: Termination reason (e.g. OOMKilled, Error)
             pod_scheduled: Whether the pod has been scheduled
+            llm_available: Whether the optional LLM analysis stage is reachable.
+                When False the prediction is still computed in full on the
+                offline path but is tagged ``degraded=True`` with
+                ``reroute_reason="llm_unavailable"`` (or
+                ``"kalman_unstable+llm_unavailable"`` if the Kalman stage was
+                also dropped) — the LLM fallback is never skipped silently.
 
         Returns:
-            PredictionResult with risk score, TTF, confidence, and trends.
+            PredictionResult with risk score, TTF, confidence, trends, and the
+            ``path`` / ``degraded`` / ``reroute_reason`` observability tags.
         """
         # Calculate Bayesian risk score
         pod_metrics = {
@@ -147,6 +196,22 @@ class Predictor:
             markov_p_failed,
         )
 
+        # ── P7: deterministic reroute, never a silent degradation ──────────
+        # The Kalman stage owns the trend/confidence signal. When its
+        # confidence drops below KALMAN_MIN_CONFIDENCE the stage is dropped
+        # and the prediction is re-tagged as produced by markov+bayesian.
+        # The Bayesian risk above still runs on the observed signals, so a
+        # reroute re-labels trust, it never discards the risk computation.
+        path = DEFAULT_PREDICTION_PATH
+        reroute_reasons: list[str] = []
+        if confidence < KALMAN_MIN_CONFIDENCE:
+            path = KALMAN_FREE_PREDICTION_PATH
+            reroute_reasons.append(REROUTE_KALMAN_UNSTABLE)
+        if not llm_available:
+            # Path is unchanged (the LLM stage lives outside the predictor);
+            # the missing fallback is tagged instead of silently skipped.
+            reroute_reasons.append(REROUTE_LLM_UNAVAILABLE)
+
         # Create result
         result = PredictionResult(
             pod_key=pod_key,
@@ -160,6 +225,9 @@ class Predictor:
             cpu_pct=cpu_pct,
             anomaly_score=max(memory_anomaly_score, cpu_anomaly_score),
             blast_radius=blast_radius,
+            path=path,
+            degraded=bool(reroute_reasons),
+            reroute_reason="+".join(reroute_reasons),
         )
 
         # Store prediction

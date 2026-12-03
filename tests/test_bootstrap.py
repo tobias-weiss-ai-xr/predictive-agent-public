@@ -145,6 +145,14 @@ def test_bootstrap_returns_component_set():
         assert hasattr(cs, f)
 
 
+def test_bootstrap_wires_notifier_to_remediation_manager():
+    """P6 round-trip: review deferrals must reach the live operator channel."""
+    cs = bootstrap.initialize_components("kubernetes", _make_hooks(
+        create_remediation_manager=lambda: MagicMock(rl_policy=None,
+                                                     get_stats=lambda: {"registered_actions": 5})))
+    assert cs.remediation_manager.notifier is cs.notifier
+
+
 @pytest.mark.parametrize("backend_str,enum_name", [
     ("openai", "OPENAI"),
     ("saia", "SAIA"),
