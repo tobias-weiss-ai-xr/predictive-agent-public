@@ -893,8 +893,12 @@ class RemediationManager:
                     continue
 
                 # P6 bounded autonomy: actions at/above REMEDIATION_REVIEW_TIER
-                # never execute without human approval.
-                gated = self._gate_reviews(action, target, namespace, risk_score)
+                # never execute without human approval; the fleet-impact
+                # (blast-radius) gate is applied for every action too.
+                blast_radius = int(getattr(prediction, "blast_radius", 0) or 0)
+                gated = self._gate_reviews(
+                    action, target, namespace, risk_score, blast_radius=blast_radius
+                )
                 if gated is not None:
                     results.append(gated)
                     continue
@@ -1318,31 +1322,97 @@ class RemediationManager:
     def _review_signature(self, namespace: str, target: str, action_name: str) -> str:
         return f"{(namespace or '-')}/{(target or '-')}/{action_name}"
 
-    def _gate_reviews(self, action, target: str, namespace: str, risk_score: float):
+    def _gate_reviews(
+        self,
+        action,
+        target: str,
+        namespace: str,
+        risk_score: float,
+        *,
+        blast_radius: int = 0,
+    ):
         """Return a deferred RemediationResult if the action needs review.
 
-        An action at/above the configured REMEDIATION_REVIEW_TIER is never
-        executed until its (namespace, target, action) signature is approved;
-        the deferral is logged at WARN, recorded in the remediation audit log
-        (binary observability) and queued for GET /review — never silent.
+        Two independent gates feed the same review queue:
+
+        * P6 tier gate: an action at/above the configured
+          REMEDIATION_REVIEW_TIER is never executed until its (namespace,
+          target, action) signature is approved.
+        * R2-T1 fleet-impact gate: an action on a pod whose knowledge-graph
+          blast radius exceeds REMEDIATION_BLAST_RADIUS_MAX is deferred for
+          human review too — even when its tier is below the configured review
+          tier and even when REMEDIATION_REVIEW_TIER=none.
+
+        A deferral is logged at WARN, recorded in the remediation audit log
+        (binary observability) and queued for GET /review — never silent. A
+        review already pending for the same signature is never duplicated.
         """
         from predictive_agent import config as _cfg
 
         tier = getattr(action, "risk_tier", "moderate")
-        if self.review_tier not in _cfg.RISK_TIERS:
-            return None  # gate disabled ("none")
-        if _cfg.RISK_TIERS.get(tier, 1) < _cfg.RISK_TIERS[self.review_tier]:
-            return None  # below the configured tier: no review needed
-
         sig = self._review_signature(namespace, target, action.name)
+
+        # Approved and still valid: let the existing approval path proceed —
+        # neither the tier nor the blast-radius gate re-locks an approved sig.
         approved_at = self._approved.get(sig)
         if approved_at is not None and (_now() - approved_at) <= self.review_ttl_s:
             return None  # approved and still valid
 
+        # R2-T1: independent fleet-impact gate (apply before the tier check so
+        # an over-limit blast radius defers even below the tier and with
+        # REMEDIATION_REVIEW_TIER=none).
+        blast_limited = (
+            _cfg.REMEDIATION_BLAST_RADIUS_MAX > 0
+            and blast_radius > _cfg.REMEDIATION_BLAST_RADIUS_MAX
+            and _cfg.REMEDIATION_BLAST_RADIUS_REVIEW_HELD
+        )
+
+        # P6 tier gate (unchanged for non-blast-limited actions).
+        if self.review_tier not in _cfg.RISK_TIERS:
+            tier_gated = False  # gate disabled ("none")
+        else:
+            tier_gated = (
+                _cfg.RISK_TIERS.get(tier, 1) >= _cfg.RISK_TIERS[self.review_tier]
+            )
+
+        if not blast_limited and not tier_gated:
+            return None  # no review needed
+
+        # Never queue a duplicate: a pending review for the same signature
+        # keeps the action deferred until the human approves (it stays in the
+        # queue / review list exactly once). reviews_deferred therefore does
+        # not grow on repeated reconcile cycles.
+        existing = next(
+            (
+                i for i in self.review_queue.values()
+                if i.get("signature") == sig and i.get("status") == "pending"
+            ),
+            None,
+        )
+        if existing is not None:
+            logger.warning(
+                "Remediation decision: action=%s target=%s outcome=review_required "
+                "reason=review already pending for signature %s (review id %s)",
+                action.name, target, sig, existing.get("id", ""),
+            )
+            result = RemediationResult(
+                action=action.name,
+                target=target,
+                success=False,
+                dry_run=self.dry_run,
+                message=(
+                    f"review_required: approval still pending for signature {sig} "
+                    f"(review id {existing.get('id', '')})"
+                ),
+                outcome=RemediationOutcome.REVIEW_REQUIRED.value,
+            )
+            record_remediation_metric(action.name, RemediationOutcome.REVIEW_REQUIRED)
+            return result
+
         # Defer: queue for review + loud logs + binary-observability record.
         self._review_seq += 1
         rid = f"rev-{self._review_seq}"
-        self.review_queue[rid] = {
+        review_item: dict = {
             "id": rid,
             "signature": sig,
             "action": action.name,
@@ -1353,21 +1423,39 @@ class RemediationManager:
             "status": "pending",
             "created_at": _utc_now(),
         }
+        if blast_limited:
+            review_item["blast_radius"] = int(blast_radius)
+            review_item["reason"] = "blast_radius_exceeded"
+        self.review_queue[rid] = review_item
         self.reviews_deferred += 1
-        logger.warning(
-            "Remediation decision: action=%s target=%s outcome=review_required "
-            "reason=tier %s >= REMEDIATION_REVIEW_TIER=%s (approve via POST /review)",
-            action.name, target, tier, self.review_tier,
-        )
+        if blast_limited:
+            logger.warning(
+                "Remediation decision: action=%s target=%s outcome=review_required "
+                "reason=blast_radius_exceeded blast_radius=%s "
+                "REMEDIATION_BLAST_RADIUS_MAX=%s (approve via POST /review)",
+                action.name, target, blast_radius, _cfg.REMEDIATION_BLAST_RADIUS_MAX,
+            )
+            message = (
+                f"review_required: blast radius {blast_radius} > "
+                f"REMEDIATION_BLAST_RADIUS_MAX={_cfg.REMEDIATION_BLAST_RADIUS_MAX}; "
+                f"approve signature {sig} (review id {rid})"
+            )
+        else:
+            logger.warning(
+                "Remediation decision: action=%s target=%s outcome=review_required "
+                "reason=tier %s >= REMEDIATION_REVIEW_TIER=%s (approve via POST /review)",
+                action.name, target, tier, self.review_tier,
+            )
+            message = (
+                f"review_required: tier {tier} >= {self.review_tier}; "
+                f"approve signature {sig} (review id {rid})"
+            )
         result = RemediationResult(
             action=action.name,
             target=target,
             success=False,
             dry_run=self.dry_run,
-            message=(
-                f"review_required: tier {tier} >= {self.review_tier}; "
-                f"approve signature {sig} (review id {rid})"
-            ),
+            message=message,
             outcome=RemediationOutcome.REVIEW_REQUIRED.value,
         )
         record_remediation_metric(action.name, RemediationOutcome.REVIEW_REQUIRED)
@@ -1375,7 +1463,13 @@ class RemediationManager:
         self._add_to_remediation_log(result, namespace)
         # Round-trip the deferral to the operator channel: the alert carries
         # the review id + signature so approval is a single POST /review away.
-        self._notify_review_required(rid, sig, tier, action, target, namespace, risk_score)
+        self._notify_review_required(
+            rid, sig, tier, action, target, namespace, risk_score,
+            blast_radius=blast_radius if blast_limited else None,
+            max_blast_radius=(
+                _cfg.REMEDIATION_BLAST_RADIUS_MAX if blast_limited else None
+            ),
+        )
         return result
 
     def _notify_review_required(
@@ -1387,6 +1481,9 @@ class RemediationManager:
         target: str,
         namespace: str,
         risk_score: float,
+        *,
+        blast_radius: Optional[int] = None,
+        max_blast_radius: Optional[int] = None,
     ) -> None:
         """Push a review deferral to the operator channel (Matrix round-trip).
 
@@ -1398,15 +1495,20 @@ class RemediationManager:
         notifier = getattr(self, "notifier", None)
         if notifier is None:
             return
-        details = json.dumps(
-            {
-                "review_id": rid,
-                "signature": sig,
-                "tier": tier,
-                "risk_score": round(float(risk_score), 4),
-                "approve": f"POST /review id={rid}",
-            }
-        )
+        payload: dict = {
+            "review_id": rid,
+            "signature": sig,
+            "tier": tier,
+            "risk_score": round(float(risk_score), 4),
+            "approve": f"POST /review id={rid}",
+        }
+        # R2-T1 fleet-impact gate: include the offending blast radius and the
+        # configured cap so the operator can judge the blast before approving.
+        if blast_radius is not None:
+            payload["blast_radius"] = int(blast_radius)
+        if max_blast_radius is not None:
+            payload["max"] = int(max_blast_radius)
+        details = json.dumps(payload)
         try:
             notifier.notify(
                 alert_type="review_required",
@@ -1853,8 +1955,12 @@ class RemediationManager:
             return dedup
 
         # P6 bounded autonomy: the planner path honours the same review gate
-        # and per-action checkpoint as the reactive path.
-        gated = self._gate_reviews(action, target, namespace, risk_score)
+        # (tier + fleet-impact blast radius) and per-action checkpoint as the
+        # reactive path.
+        blast_radius = int(getattr(prediction, "blast_radius", 0) or 0)
+        gated = self._gate_reviews(
+            action, target, namespace, risk_score, blast_radius=blast_radius
+        )
         if gated is not None:
             self.context.audit_log.append(
                 {

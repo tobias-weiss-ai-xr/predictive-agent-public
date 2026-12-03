@@ -16,7 +16,10 @@ Design constraints (bounded autonomy):
     controller reverts direct patches).
   * ``mode="gitops"`` edits the manifest in a local checkout of the ArgoCD
     source repo and commits (+ optionally pushes). This survives controllers
-    with selfHeal+prune that revert direct kubectl patches.
+    with selfHeal+prune that revert direct kubectl patches. Before committing,
+    an optional operator-configured CI gate (``FIX_IMAGE_GITOPS_CI_GATE``,
+    a shell command run from the repo directory) must pass; a failing gate
+    restores the manifest and aborts without committing or pushing.
   * The action is reversible: the previous image is recorded and restored by
     ``revert`` after a failed verification (or on request).
 
@@ -30,6 +33,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 
 from predictive_agent import config
@@ -151,6 +155,7 @@ class FixImageAction(RemediationAction):
         gitops_manifest=None,
         gitops_branch=None,
         gitops_push=None,
+        gitops_ci_gate=None,
         kubectl_timeout=None,
     ):
         self.targets = config.FIX_IMAGE_TARGETS if targets is None else targets
@@ -182,6 +187,14 @@ class FixImageAction(RemediationAction):
         )
         self.gitops_push = (
             config.FIX_IMAGE_GITOPS_PUSH if gitops_push is None else bool(gitops_push)
+        )
+        # Optional CI gate for gitops mode: a shell command run from the repo
+        # directory after the manifest is staged and before it is committed.
+        # Empty string disables the gate. Operator-controlled config (never
+        # model-supplied), so shell interpolation of the value is acceptable.
+        self.gitops_ci_gate = (
+            os.environ.get("FIX_IMAGE_GITOPS_CI_GATE", "") if gitops_ci_gate is None
+            else (gitops_ci_gate or "")
         )
         self.kubectl_timeout = (
             config.FIX_IMAGE_KUBECTL_TIMEOUT_S if kubectl_timeout is None
@@ -329,6 +342,30 @@ class FixImageAction(RemediationAction):
         )
         return result
 
+    def _gitops_rollback(
+        self, repo_dir: str, manifest_rel: str, manifest_path: str, old_text: str
+    ) -> None:
+        """Best-effort restore of the manifest and git index after a failed
+        pre-commit step (CI gate / git add). Never raises.
+
+        ``git checkout HEAD -- <path>`` runs first so the staged blob is dropped
+        from the index — the plain ``git checkout -- <path>`` form would
+        re-create the *staged* (edited) content in the worktree. The original
+        text is then written back so the worktree matches even when HEAD does
+        not know the file (e.g. a manifest that was never committed).
+        """
+        _run(
+            ["git", "-C", repo_dir, "checkout", "HEAD", "--", manifest_rel],
+            self.kubectl_timeout,
+        )
+        try:
+            with open(manifest_path, "w", encoding="utf-8") as fh:
+                fh.write(old_text)
+        except OSError as e:
+            logger.warning(
+                "fix_image: could not restore gitops manifest %s: %s", manifest_path, e
+            )
+
     def _gitops_apply(self, ns, deployment, fix, context) -> RemediationResult:
         repo_dir = self.gitops_repo_dir
         manifest_rel = self.gitops_manifest
@@ -360,37 +397,77 @@ class FixImageAction(RemediationAction):
                 message=f"fix_image: gitops manifest edit failed: {e}",
             )
 
-        commands = []
+        commands: list[list[str]] = []
+        failures: list[str] = []
         if not context.dry_run:
-            # write the edited manifest
+            # write the edited manifest and stage it — the commit happens
+            # only after the (optional) CI gate passes below.
             with open(manifest_path, "w", encoding="utf-8") as fh:
                 fh.write(new_text)
-            commands.append(["git", "-C", repo_dir, "add", manifest_rel])
-            commands.append([
+            add_cmd = ["git", "-C", repo_dir, "add", manifest_rel]
+            commands.append(add_cmd)
+            rc, out, err = _run(add_cmd, self.kubectl_timeout)
+            if rc != 0:
+                self._gitops_rollback(repo_dir, manifest_rel, manifest_path, old_text)
+                return RemediationResult(
+                    action=self.name,
+                    target=deployment,
+                    success=False,
+                    dry_run=context.dry_run,
+                    message=f"fix_image: gitops git add failed: {err or out}",
+                    command=" ".join(add_cmd),
+                )
+            if self.gitops_ci_gate:
+                # Operator-controlled gate (never model-supplied), so shell
+                # interpolation of the configured command is acceptable.
+                gate_cmd = [
+                    "bash", "-lc",
+                    f"cd {shlex.quote(repo_dir)} && {self.gitops_ci_gate}",
+                ]
+                commands.append(gate_cmd)
+                rc, out, err = _run(gate_cmd, self.kubectl_timeout)
+                if rc != 0:
+                    detail = err or out or f"exit code {rc}"
+                    self._gitops_rollback(
+                        repo_dir, manifest_rel, manifest_path, old_text
+                    )
+                    return RemediationResult(
+                        action=self.name,
+                        target=deployment,
+                        success=False,
+                        dry_run=context.dry_run,
+                        message=f"fix_image: gitops CI gate failed: {detail}",
+                        command=" ".join(gate_cmd),
+                    )
+            commit_cmd = [
                 "git", "-C", repo_dir, "commit", "-m",
                 f"fix({deployment}): apply image fix -> {new_image} (predictive-agent fix_image)",
-            ])
+            ]
+            commands.append(commit_cmd)
+            rc, out, err = _run(commit_cmd, self.kubectl_timeout)
+            if rc != 0:
+                failures.append(f"{' '.join(commit_cmd)}: {err or out}")
             if self.gitops_push:
-                commands.append(
-                    ["git", "-C", repo_dir, "push", "origin", self.gitops_branch]
-                )
+                push_cmd = ["git", "-C", repo_dir, "push", "origin", self.gitops_branch]
+                commands.append(push_cmd)
+                rc, out, err = _run(push_cmd, self.kubectl_timeout)
+                if rc != 0:
+                    failures.append(f"{' '.join(push_cmd)}: {err or out}")
         else:
-            # dry-run: simulate the workflow without touching the repo
+            # dry-run: simulate the workflow without touching the repo and
+            # without running the CI gate (commands are reported, not executed)
             commands.append(["git", "-C", repo_dir, "add", manifest_rel])
             commands.append(["git", "-C", repo_dir, "commit", "-m", "(dry-run)"])
             if self.gitops_push:
                 commands.append(["git", "-C", repo_dir, "push", "origin", self.gitops_branch])
 
-        failures = []
-        for cmd in commands:
-            rc, out, err = _run(cmd, self.kubectl_timeout)
-            if rc != 0:
-                failures.append(f"{' '.join(cmd)}: {err or out}")
         success = not failures
-        message = (
-            "; ".join(failures) if failures
-            else f"gitops image fix staged: {old_image} -> {new_image}"
-        )
+        if success:
+            verb = "simulated" if context.dry_run else "committed"
+            gate_note = " (CI gate passed)" if (not context.dry_run and self.gitops_ci_gate) else ""
+            message = f"gitops image fix {verb}: {old_image} -> {new_image}{gate_note}"
+        else:
+            message = "; ".join(failures)
         return RemediationResult(
             action=self.name,
             target=deployment,

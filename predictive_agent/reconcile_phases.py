@@ -24,6 +24,7 @@ from predictive_agent import config, log_surfaces
 from predictive_agent.collector import container_restarted_recently, docker_status_signals
 from predictive_agent.pod_collection import kubectl_binary_missing
 from predictive_agent.self_health import DegradedCycleTracker, SelfHealthAlerter
+from predictive_agent.self_rollback import SelfRollbackGuard, rollback_enabled
 
 logger = logging.getLogger("predictive-agent")
 
@@ -1327,6 +1328,78 @@ def _spawn_llm_analysis(
     ).start()
 
 
+# ── Phase 5: self-maintaining operator (review-gated canary rollback) ──────
+# Lazily created per remediation-manager so tests that build ReconcileContext
+# directly work unchanged; reset via reset_self_rollback().
+_self_rollback_guard: SelfRollbackGuard | None = None
+
+
+def _get_self_rollback_guard(ctx: "ReconcileContext") -> SelfRollbackGuard | None:
+    """Return the module-level self-rollback guard for ctx's remediation manager.
+
+    Rebuilt when the manager instance changes (tests re-wire components) or the
+    notifier is swapped. ``None`` when there is no remediation manager — the
+    guard needs its review gate.
+    """
+    global _self_rollback_guard
+    manager = ctx.remediation_manager
+    if manager is None:
+        return None
+    if (
+        _self_rollback_guard is None
+        or _self_rollback_guard.manager is not manager
+        or _self_rollback_guard.notifier is not ctx.notifier
+    ):
+        _self_rollback_guard = SelfRollbackGuard(manager, notifier=ctx.notifier)
+    return _self_rollback_guard
+
+
+def reset_self_rollback() -> None:
+    """Drop cached self-rollback state (tests / component re-wiring)."""
+    global _self_rollback_guard
+    _self_rollback_guard = None
+
+
+def self_rollback_status() -> dict:
+    """Guard status for /status-style introspection."""
+    guard = _self_rollback_guard
+    if guard is None:
+        return {"enabled": rollback_enabled(), "status": "uninitialized"}
+    return guard.status()
+
+
+def apply_self_rollback_guard(ctx: "ReconcileContext") -> None:
+    """Queue a review-gated operator rollback when the agent itself degrades.
+
+    Bounded autonomy: this only ever *files a review* — the rollback is
+    executed by a human-approved ``OperatorRollbackAction``, never here.
+    Disabled (env ``OPERATOR_ROLLBACK_ENABLED``) it is a pure no-op, and any
+    guard failure is logged and swallowed: a broken guard must never break the
+    reconcile loop.
+    """
+    try:
+        if not rollback_enabled():
+            return
+        guard = _get_self_rollback_guard(ctx)
+        if guard is None:
+            return
+        result = guard.check(degraded=True)
+        status = result.get("status", "error")
+        if status == "review_required":
+            logger.warning(
+                "Self-rollback guard: status=%s review_id=%s signature=%s target_image=%s "
+                "(approve via POST /review; nothing executed)",
+                status, result.get("review_id"), result.get("signature"),
+                result.get("target_image"),
+            )
+        else:
+            logger.info(
+                "Self-rollback guard: status=%s reason=%s", status, result.get("reason"),
+            )
+    except Exception as e:  # noqa: BLE001 - never break reconcile
+        logger.warning("Self-rollback guard failed (ignored): %s", e)
+
+
 # ── Phase 4: calibration drift guardrail ────────────────────────────────────
 
 
@@ -1339,6 +1412,10 @@ def apply_calibration_guardrail(ctx: ReconcileContext) -> None:
     was_degraded = getattr(ctx.remediation_manager, "degraded", False)
     ctx.remediation_manager.degraded = drift
     if drift:
+        # Phase 5 (self-maintaining operator): the degraded build may be the
+        # problem — offer a review-gated rollback of the operator itself to
+        # the last-good image. Never executes, never breaks reconcile.
+        apply_self_rollback_guard(ctx)
         # Drift-aware reweighting (#10): unlearn potentially stale/misleading
         # transitions so the planner stops acting on outdated dynamics.
         try:

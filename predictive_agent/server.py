@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict, is_dataclass
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -143,6 +144,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(data.encode())
 
     # ── Routing ──────────────────────────────────────────────────────────────
+    def _query_int(self, name, default):
+        """Read an integer query parameter, clamped to a sane 1..100 range."""
+        raw = parse_qs(urlparse(self.path).query).get(name, [None])[0]
+        try:
+            value = int(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        return max(1, min(value, 100))
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/healthz":
@@ -164,6 +174,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_response(self._status_dict())
         elif path == "/predictions":
             self._send_response(self._predictions_dict())
+        elif path == "/posture":
+            self._send_response(self._posture_dict(self._query_int("limit", 10)))
         elif path == "/state":
             self._send_response(self._state_dict())
         elif path == "/history":
@@ -298,6 +310,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "get_at_risk",
                 "Pods currently at or above the risk threshold.",
                 empty_schema, lambda args: self._at_risk_dict()),
+            "get_posture": Tool(
+                "get_posture",
+                "Fleet posture: namespace risk concentration, blast-radius "
+                "hotspots, top at-risk pods.",
+                empty_schema, lambda args: self._posture_dict()),
             "get_state": Tool(
                 "get_state",
                 "Per-pod StateModel tracker snapshot (state, memory/cpu pct, hysteresis).",
@@ -332,6 +349,80 @@ class RequestHandler(BaseHTTPRequestHandler):
         pods = [p for p in pods if p.get("risk_score", 0.0) >= threshold]
         pods.sort(key=lambda p: p.get("risk_score", 0.0), reverse=True)
         return {"threshold": threshold, "count": len(pods), "pods": pods}
+
+    def _posture_dict(self, limit=10):
+        """GET /posture and MCP ``get_posture`` — fleet-level risk posture.
+
+        Aggregates the live per-pod predictions into a fleet view: risk
+        concentration per namespace (``by_namespace``), blast-radius hotspots
+        and the top at-risk pods. Every pod with a prediction is counted, even
+        when it sits below the threshold, so ``max_blast_radius`` reflects the
+        whole namespace and not only the currently at-risk subset.
+
+        Args:
+            limit: Maximum number of entries in ``blast_radius_hotspots``,
+                ``top_risk`` and ``top_actions`` (clamped to 1..100).
+
+        Returns:
+            A JSON-serialisable dict; zeros/empty containers when no
+            predictor is wired (the server always answers).
+        """
+        try:
+            limit = max(1, min(int(limit), 100))
+        except (TypeError, ValueError):
+            limit = 10
+        pred = _context.predictor
+        threshold = getattr(pred, "risk_threshold", 0.5) if pred is not None else 0.5
+        threshold = float(threshold or 0.0)
+
+        by_namespace: dict = {}
+        at_risk: list = []
+        for p in _all_predictions(pred):
+            pod_key = str(getattr(p, "pod_key", "") or "")
+            risk = float(getattr(p, "risk_score", 0.0) or 0.0)
+            blast = int(getattr(p, "blast_radius", 0) or 0)
+            ns = pod_key.split("/", 1)[0] if pod_key else ""
+            entry = by_namespace.setdefault(ns, {
+                "pods": 0, "at_risk": 0, "max_risk": 0.0,
+                "mean_risk": 0.0, "max_blast_radius": 0,
+            })
+            entry["pods"] += 1
+            entry["max_risk"] = max(entry["max_risk"], risk)
+            entry["max_blast_radius"] = max(entry["max_blast_radius"], blast)
+            # mean_risk is filled in below; keep a running sum meanwhile.
+            entry["_risk_sum"] = entry.get("_risk_sum", 0.0) + risk
+            if risk >= threshold:
+                entry["at_risk"] += 1
+                at_risk.append({
+                    "pod_key": pod_key,
+                    "risk_score": risk,
+                    "blast_radius": blast,
+                    "markov_state": str(getattr(p, "markov_state", "") or ""),
+                })
+
+        for entry in by_namespace.values():
+            risk_sum = entry.pop("_risk_sum", 0.0)
+            entry["max_risk"] = round(entry["max_risk"], 4)
+            entry["mean_risk"] = round(risk_sum / entry["pods"], 4) if entry["pods"] else 0.0
+
+        hotspots = [p for p in at_risk if p["blast_radius"] > 0]
+        hotspots.sort(key=lambda p: (p["blast_radius"], p["risk_score"]), reverse=True)
+        top_risk = sorted(at_risk, key=lambda p: (p["risk_score"], p["blast_radius"]),
+                          reverse=True)
+        # top_actions mirrors top_risk: the same pods, in the order an operator
+        # (or the remediation planner) should look at them first.
+        top_actions = [dict(p) for p in top_risk[:limit]]
+
+        return {
+            "total_pods": sum(e["pods"] for e in by_namespace.values()),
+            "at_risk_count": len(at_risk),
+            "threshold": threshold,
+            "by_namespace": by_namespace,
+            "blast_radius_hotspots": hotspots[:limit],
+            "top_risk": top_risk[:limit],
+            "top_actions": top_actions,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        }
 
     # ── Endpoint payloads ────────────────────────────────────────────────────
     # State name to numeric mapping for Prometheus

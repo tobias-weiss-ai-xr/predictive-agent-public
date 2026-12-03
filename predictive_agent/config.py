@@ -205,6 +205,20 @@ REMEDIATION_REVIEW_TIER = os.environ.get("REMEDIATION_REVIEW_TIER", "none").lowe
 REMEDIATION_TIMEOUT_S = float(os.environ.get("REMEDIATION_TIMEOUT_S", "120"))
 # How long an approval stays valid before the same action needs review again.
 REMEDIATION_REVIEW_TTL_S = float(os.environ.get("REMEDIATION_REVIEW_TTL_S", "900"))
+# ── R2-T1: fleet-impact (blast-radius) review gate ──────────────────────
+# A remediation action on a pod whose knowledge-graph blast radius exceeds
+# REMEDIATION_BLAST_RADIUS_MAX is never executed unattended; it is deferred
+# for human review exactly like the P6 tier gate (queued + notified). This is
+# an independent fleet-impact policy: it gates actions even when their tier is
+# below REMEDIATION_REVIEW_TIER and even when REMEDIATION_REVIEW_TIER=none.
+# 0 disables the blast-radius gate (default, matching v4.2.0 behaviour).
+REMEDIATION_BLAST_RADIUS_MAX = int(os.environ.get("REMEDIATION_BLAST_RADIUS_MAX", "0"))
+# When True (default) an over-limit blast radius holds the action for review.
+# Set to false/0/no to log-and-proceed instead of deferring (emergency kill
+# switch for the fleet-impact gate).
+REMEDIATION_BLAST_RADIUS_REVIEW_HELD = os.environ.get(
+    "REMEDIATION_BLAST_RADIUS_REVIEW_HELD", "true"
+).lower() in ("true", "1", "yes")
 
 # Risk tiers ordered from least to most invasive (P6).
 RISK_TIERS = {"safe": 0, "moderate": 1, "destructive": 2}
@@ -446,6 +460,8 @@ ALERT_FEED_RISK_BOOST = float(os.environ.get("ALERT_FEED_RISK_BOOST", "0.15"))
 CEPH_WATCH_ENABLED = os.environ.get("CEPH_WATCH_ENABLED", "false").lower() in (
     "true", "1", "yes"
 )
+
+
 # ─── Startup safety guard (P6 arming) ────────────────────────────────────
 # Destructive remediation action classes and the flag that arms them
 # (predictive_agent/actions/):
