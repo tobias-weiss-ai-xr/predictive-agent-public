@@ -29,6 +29,7 @@ GRAPHITI_MCP_URL = os.environ.get("GRAPHITI_MCP_URL", "http://127.0.0.1:8000")
 # Backward compatibility alias
 DGRAPH_URL = GRAPHITI_MCP_URL
 BLAST_RADIUS_CACHE_SECONDS = int(os.environ.get("BLAST_RADIUS_CACHE_SECONDS", "300"))
+KG_SNAPSHOT_LIMIT = int(os.environ.get("KG_SNAPSHOT_LIMIT", "5000"))
 # HTTP Basic credential "user:pass" — sent as an Authorization: Basic header on
 # every request when non-empty. The production Graphiti MCP endpoint requires
 # Basic Auth (since 2026-08-16).
@@ -59,6 +60,8 @@ class GraphitiMCPClient:
         self._facts_cache: dict[tuple[str, str, str], tuple[float, int]] = {}  # (pod_key, workload, node_name) -> (timestamp, blast_radius)
         self._deployment_cache: dict[tuple[str, str], tuple[float, int]] = {}  # (namespace, workload) -> (timestamp, siblings)
         self._node_cache: dict[str, tuple[float, int]] = {}  # node_name -> (timestamp, siblings capped)
+        self._snapshot: Optional[dict[str, dict[str, int]]] = None
+        self._snapshot_ts = 0.0
 
     def _auth_headers(self) -> dict:
         """Authorization headers derived from GRAPHITI_AUTH (empty -> {})."""
@@ -222,6 +225,47 @@ class GraphitiMCPClient:
                 facts = data.get("facts", [])
         return [fact for fact in facts if isinstance(fact, dict)]
 
+    def _topology_snapshot(self) -> Optional[dict[str, dict[str, int]]]:
+        """Fetch all deployment/node facts once and cache aggregate sibling counts.
+
+        Two broad ``search_memory_facts`` calls replace one call per workload and
+        one per node. Missing keys fall back to the per-key queries below.
+        """
+        if self._snapshot is not None:
+            if time.time() - self._snapshot_ts < BLAST_RADIUS_CACHE_SECONDS:
+                return self._snapshot
+
+        dep_sources: dict[str, set[str]] = {}
+        node_sources: dict[str, set[str]] = {}
+        queries = (
+            ("belongs to deployment", " belongs to deployment ", dep_sources),
+            ("runs on node", " runs on node ", node_sources),
+        )
+        for query, marker, bucket in queries:
+            result = self.search_facts(query, limit=KG_SNAPSHOT_LIMIT)
+            facts = self._facts_from_result(result)
+            for fact in facts:
+                text = str(fact.get("fact", ""))
+                if marker not in text:
+                    continue
+                key = text.split(marker, 1)[1].strip()
+                source_uuid = fact.get("source_node_uuid")
+                if key and source_uuid:
+                    bucket.setdefault(key, set()).add(source_uuid)
+
+        self._snapshot = {
+            "deployments": {
+                key: max(0, len(sources) - 1)
+                for key, sources in dep_sources.items()
+            },
+            "nodes": {
+                key: max(0, len(sources) - 1)
+                for key, sources in node_sources.items()
+            },
+        }
+        self._snapshot_ts = time.time()
+        return self._snapshot
+
     def _deployment_radius(self, namespace: str, workload: str) -> int:
         """Sibling-pod count for a deployment, cached once per workload."""
         workload = (workload or "").strip()
@@ -299,8 +343,20 @@ class GraphitiMCPClient:
                 return radius
 
         namespace, _, _ = pod_key.partition("/")
-        workload_radius = self._deployment_radius(namespace, workload)
-        node_radius = self._node_radius(node_name)
+        workload_key = f"{namespace}/{workload}" if workload else ""
+        snapshot = self._topology_snapshot()
+        if snapshot is not None:
+            workload_radius = snapshot["deployments"].get(workload_key)
+            if workload_radius is None:
+                workload_radius = self._deployment_radius(namespace, workload)
+            node_radius = snapshot["nodes"].get(node_name)
+            if node_radius is None:
+                node_radius = self._node_radius(node_name)
+            if TOPOLOGY_SHARED_NODE_MAX > 0:
+                node_radius = min(node_radius, TOPOLOGY_SHARED_NODE_MAX)
+        else:
+            workload_radius = self._deployment_radius(namespace, workload)
+            node_radius = self._node_radius(node_name)
         radius = max(workload_radius, node_radius)
         self._facts_cache[cache_key] = (time.time(), radius)
         return radius
@@ -439,6 +495,8 @@ class GraphitiMCPClient:
         self._facts_cache.clear()
         self._deployment_cache.clear()
         self._node_cache.clear()
+        self._snapshot = None
+        self._snapshot_ts = 0.0
 
 
 # Backward compatibility alias

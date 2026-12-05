@@ -151,3 +151,34 @@ def test_deployment_and_node_radius_cache_across_pods():
     assert client.get_blast_radius_from_facts("openedusuite/p2", workload="intercom-service", node_name="clrz14-08") == 2
     assert calls.count("intercom-service") == 1
     assert calls.count("clrz14-08") == 1
+
+
+def test_topology_snapshot_uses_two_broad_queries():
+    facts = {
+        "belongs to deployment": [
+            {"source_node_uuid": "p1", "fact": "openedusuite/p1 belongs to deployment openedusuite/intercom-service"},
+            {"source_node_uuid": "p2", "fact": "openedusuite/p2 belongs to deployment openedusuite/intercom-service"},
+            {"source_node_uuid": "p3", "fact": "openedusuite/p3 belongs to deployment openedusuite/intercom-service"},
+        ],
+        "runs on node": [
+            {"source_node_uuid": "p1", "fact": "openedusuite/p1 runs on node clrz14-08"},
+            {"source_node_uuid": "p2", "fact": "openedusuite/p2 runs on node clrz14-08"},
+            {"source_node_uuid": "p3", "fact": "openedusuite/p3 runs on node clrz14-08"},
+        ],
+    }
+    client = _client(facts)
+    calls = []
+    original = client.search_facts
+    def counting(query, limit=100, group_ids=None):
+        calls.append(query)
+        return original(query, limit=limit, group_ids=group_ids)
+    client.search_facts = counting
+
+    assert client.get_blast_radius_from_facts(
+        "openedusuite/p1", workload="intercom-service", node_name="clrz14-08"
+    ) == 2
+    assert client.get_blast_radius_from_facts(
+        "openedusuite/p2", workload="intercom-service", node_name="clrz14-08"
+    ) == 2
+    assert calls.count("belongs to deployment") == 1
+    assert calls.count("runs on node") == 1
