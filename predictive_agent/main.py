@@ -17,6 +17,7 @@ endpoints.
 """
 
 import logging
+import os
 import signal
 import sys
 import threading
@@ -415,9 +416,19 @@ def _setup_logging() -> None:
         level = logging.DEBUG
     elif config.LOG_VERBOSITY.lower() == "warn":
         level = logging.WARNING
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if config.LOG_FILE:
+        try:
+            directory = os.path.dirname(config.LOG_FILE)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            handlers.append(logging.FileHandler(config.LOG_FILE, encoding="utf-8"))
+        except OSError as e:  # noqa: BLE001 - file logging is best-effort
+            logger.warning("Could not open log file %s: %s", config.LOG_FILE, e)
     logging.basicConfig(
         level=level,
         format="[%(asctime)s] [%(levelname)s] %(message)s",
+        handlers=handlers,
     )
 
 

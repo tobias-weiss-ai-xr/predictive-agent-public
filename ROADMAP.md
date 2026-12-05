@@ -424,9 +424,9 @@ The v4.4.1 roll adds durable restart-budget state and blast-radius provenance:
 The logging-sidecar policy remains an audit warning because the operator logs
 directly to stdout; that is a policy exception, not a rollout blocker.
 
-## Hardening roll R5 (v4.4.2)
+## Hardening roll R5 (v4.4.3)
 
-The v4.4.2 roll closes the R4 follow-ups:
+The v4.4.3 roll closes the R4 follow-ups:
 
 - **R5-T1 — External state backup.** The operator uploads its bounded state
   files (`state-model.json`, `action-history.json`, `predictions.json`,

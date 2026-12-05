@@ -7,7 +7,7 @@ from typing import Optional
 # ─── Core ────────────────────────────────────────────────────────────────────
 OPERATOR_NAME = os.environ.get("OPERATOR_NAME", "predictive-agent")
 OPERATOR_NAMESPACE = os.environ.get("OPERATOR_NAMESPACE", "predictive-agent")
-OPERATOR_VERSION = os.environ.get("OPERATOR_VERSION", "4.4.2")
+OPERATOR_VERSION = os.environ.get("OPERATOR_VERSION", "4.4.3")
 WATCH_NAMESPACES = os.environ.get(
     "OPERATOR_WATCH_NAMESPACES", "openedusuite,default,llm"
 ).split(",")
@@ -37,6 +37,7 @@ ANALYSIS_TTL = int(os.environ.get("ANALYSIS_TTL", "300"))
 ANALYSIS_TTL_MAX = int(os.environ.get("ANALYSIS_TTL_MAX", "1200"))
 MAX_PODS_PER_CYCLE = int(os.environ.get("MAX_PODS_PER_CYCLE", "3"))
 LOG_VERBOSITY = os.environ.get("LOG_VERBOSITY", "info")
+LOG_FILE = os.environ.get("LOG_FILE", "")
 
 # LLM analysis: only analyze pods with risk >= this threshold
 LLM_ANALYSIS_THRESHOLD = float(os.environ.get("LLM_ANALYSIS_THRESHOLD", "0.7"))

@@ -35,7 +35,7 @@ from typing import Any, Callable, Dict, Optional
 PROTOCOL_VERSION = "2025-06-18"
 
 SERVER_NAME = "predictive-agent"
-SERVER_VERSION = "4.4.2"
+SERVER_VERSION = "4.4.3"
 
 # JSON-RPC error codes (MCP reuses the JSON-RPC 2.0 error space).
 PARSE_ERROR = -32700
