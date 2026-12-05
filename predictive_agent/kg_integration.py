@@ -240,20 +240,31 @@ class GraphitiMCPClient:
             if time.time() - ts < BLAST_RADIUS_CACHE_SECONDS:
                 return radius
 
+        namespace, _, _ = pod_key.partition("/")
         counts: List[int] = []
         # Node co-tenancy is capped like the topology fallback: every pod on a
         # busy node would otherwise be escalated as a fleet-wide risk.
-        for query, cap in ((node_name, TOPOLOGY_SHARED_NODE_MAX), (workload, 0)):
+        # Graphiti's fact search is not an exact match, so filter to the
+        # intended edge text before counting sibling pods.
+        expected = (
+            (node_name, f"runs on node {node_name}", TOPOLOGY_SHARED_NODE_MAX),
+            (workload, f"belongs to deployment {namespace}/{workload}", 0),
+        )
+        for query, suffix, cap in expected:
             query = (query or "").strip()
             if not query:
                 continue
             result = self.search_facts(query)
             facts = self._facts_from_result(result)
-            source_uuids = {
-                fact.get("source_node_uuid")
-                for fact in facts
-                if fact.get("source_node_uuid")
-            }
+            source_uuids = set()
+            for fact in facts:
+                text = str(fact.get("fact", ""))
+                # Test fixtures may omit fact; production edges always carry it.
+                if text and suffix not in text:
+                    continue
+                source_uuid = fact.get("source_node_uuid")
+                if source_uuid:
+                    source_uuids.add(source_uuid)
             if source_uuids:
                 radius = max(0, len(source_uuids) - 1)
                 if cap > 0:

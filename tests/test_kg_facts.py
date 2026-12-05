@@ -113,3 +113,15 @@ def test_node_facts_capped_to_topology_max():
     assert client.get_blast_radius_from_facts(
         "openedusuite/p1", node_name="clrz14-08"
     ) == TOPOLOGY_SHARED_NODE_MAX
+
+
+def test_fact_search_filters_noisy_matches():
+    facts = [
+        {"source_node_uuid": "p1", "fact": "openedusuite/p1 belongs to deployment openedusuite/intercom-service"},
+        {"source_node_uuid": "p2", "fact": "openedusuite/p2 belongs to deployment openedusuite/intercom-service"},
+        {"source_node_uuid": "noise", "fact": "openedusuite/noise belongs to deployment openedusuite/unrelated"},
+    ]
+    client = _client({"intercom-service": facts})
+    assert client.get_blast_radius_from_facts(
+        "openedusuite/p1", workload="intercom-service"
+    ) == 1
