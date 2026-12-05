@@ -101,3 +101,15 @@ def test_search_facts_uses_host_header(monkeypatch):
         assert headers.get("host") == "localhost:8000"
         body = json.loads(req.data.decode())
         assert body["params"]["name"] == "search_memory_facts"
+
+
+def test_node_facts_capped_to_topology_max():
+    from predictive_agent.kg_integration import TOPOLOGY_SHARED_NODE_MAX
+
+    facts = [
+        {"source_node_uuid": f"p{i}"} for i in range(TOPOLOGY_SHARED_NODE_MAX + 5)
+    ]
+    client = _client({"clrz14-08": facts})
+    assert client.get_blast_radius_from_facts(
+        "openedusuite/p1", node_name="clrz14-08"
+    ) == TOPOLOGY_SHARED_NODE_MAX

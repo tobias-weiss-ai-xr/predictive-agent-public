@@ -241,7 +241,9 @@ class GraphitiMCPClient:
                 return radius
 
         counts: List[int] = []
-        for query in (node_name, workload):
+        # Node co-tenancy is capped like the topology fallback: every pod on a
+        # busy node would otherwise be escalated as a fleet-wide risk.
+        for query, cap in ((node_name, TOPOLOGY_SHARED_NODE_MAX), (workload, 0)):
             query = (query or "").strip()
             if not query:
                 continue
@@ -253,7 +255,10 @@ class GraphitiMCPClient:
                 if fact.get("source_node_uuid")
             }
             if source_uuids:
-                counts.append(max(0, len(source_uuids) - 1))
+                radius = max(0, len(source_uuids) - 1)
+                if cap > 0:
+                    radius = min(radius, cap)
+                counts.append(radius)
 
         radius = max(counts) if counts else 0
         self._facts_cache[cache_key] = (time.time(), radius)
