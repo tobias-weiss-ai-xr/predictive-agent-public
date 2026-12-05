@@ -1,7 +1,7 @@
 # Deploying predictive-agent as a Nix container image
 
 The agent is distributed as a reproducible Nix-built OCI image
-(`predictive-agent:v4.4.3-nix`). The image runs the same `predictive_agent.main`
+(`predictive-agent:v4.4.4-nix`). The image runs the same `predictive_agent.main`
 reconcile loop used in Kubernetes, but can also run **Docker-native** (monitor
 and remediate containers on the host Docker daemon via the socket).
 
@@ -32,7 +32,7 @@ and remediate containers on the host Docker daemon via the socket).
 # equivalent to:
 #   nix build .#predictive-agent -o result-image
 #   docker load -i result-image
-docker images | grep predictive-agent   # predictive-agent  v4.4.3-nix
+docker images | grep predictive-agent   # predictive-agent  v4.4.4-nix
 ```
 
 ## Run (Docker-native, recommended for local spin-up)
@@ -55,7 +55,7 @@ docker run --rm -p 8080:8080 -p 8081:8081 \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -e OPERATOR_RUNTIME=docker -e LLM_BACKEND=none \
   -e OPERATOR_WATCH_NAMESPACES=predagent \
-  predictive-agent:v4.4.3-nix
+  predictive-agent:v4.4.4-nix
 ```
 
 ### Watching namespaces in Docker mode
@@ -67,7 +67,7 @@ container name (e.g. `predagent-demo-nginx` → namespace `predagent`). Set
 ## Run (Kubernetes)
 The existing manifests under `k8s/` deploy the agent into the
 `predictive-agent` namespace. Update the image tag in `k8s/deployment.yaml`
-to `predictive-agent:v4.4.3-nix` (or your registry path) and apply:
+to `predictive-agent:v4.4.4-nix` (or your registry path) and apply:
 ```bash
 kubectl apply -f k8s/namespace.yaml -f k8s/rbac.yaml -f k8s/pvc.yaml \
   -f k8s/configmap.yaml -f k8s/service.yaml -f k8s/deployment.yaml \

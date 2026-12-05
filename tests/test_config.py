@@ -39,7 +39,7 @@ def test_operator_version_reads_env():
 
 def test_operator_version_absent_env_falls_back():
     m = _load_config_env({"OPERATOR_VERSION": None})
-    assert m.OPERATOR_VERSION == "4.4.3"
+    assert m.OPERATOR_VERSION == "4.4.4"
 
 
 def test_operator_name_and_namespace_env():

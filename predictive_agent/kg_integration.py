@@ -34,6 +34,11 @@ BLAST_RADIUS_CACHE_SECONDS = int(os.environ.get("BLAST_RADIUS_CACHE_SECONDS", "3
 # Basic Auth (since 2026-08-16).
 GRAPHITI_AUTH = os.environ.get("GRAPHITI_AUTH", "")
 GRAPHITI_TIMEOUT = int(os.environ.get("GRAPHITI_TIMEOUT", "5"))
+# FastMCP auto-enables DNS-rebinding protection for its bound host. The cluster
+# service is addressed by a Kubernetes DNS name, so requests must carry the
+# loopback Host header the server allows (localhost:8000); otherwise it returns
+# 421 Misdirected Request / Invalid Host header.
+GRAPHITI_HOST_HEADER = os.environ.get("GRAPHITI_HOST_HEADER", "localhost:8000")
 
 
 class GraphitiMCPClient:
@@ -50,7 +55,8 @@ class GraphitiMCPClient:
         self.group_ids = group_ids  # optional KB group scope for search_nodes
         self._session_id = str(uuid.uuid4())  # placeholder until server issues one
         self._initialized = False
-        self._cache: dict[str, tuple[float, int]] = {}  # pod_key -> (timestamp, blast_radius)
+        self._cache: dict[str, tuple[float, int]] = {}  # pod_key -> (timestamp, blast_radius) for legacy node queries
+        self._facts_cache: dict[tuple[str, str, str], tuple[float, int]] = {}  # (pod_key, workload, node_name) -> (timestamp, blast_radius)
 
     def _auth_headers(self) -> dict:
         """Authorization headers derived from GRAPHITI_AUTH (empty -> {})."""
@@ -131,6 +137,8 @@ class GraphitiMCPClient:
                 "Content-Type": "application/json",
                 "Accept": "application/json, text/event-stream",
             }
+            if GRAPHITI_HOST_HEADER:
+                headers["Host"] = GRAPHITI_HOST_HEADER
             headers.update(self._auth_headers())
             if not capture_session:
                 headers["Mcp-Session-Id"] = self._session_id
@@ -177,6 +185,79 @@ class GraphitiMCPClient:
             },
         )
 
+    def search_facts(self, query: str, limit: int = 100,
+                     group_ids: Optional[list[str]] = None) -> Optional[dict]:
+        """Search Graphiti facts (edges) by their natural-language fact text.
+
+        Graphiti's ``search_nodes`` returns nodes without their incident edges;
+        blast radius needs the relationship edges. ``search_memory_facts`` uses
+        the edge fulltext index and returns ``{"facts": [...]}``.
+        """
+        if not self._ensure_initialized():
+            return None
+        arguments = {"query": query, "max_facts": limit}
+        effective_group_ids = self.group_ids if group_ids is None else group_ids
+        if effective_group_ids:
+            arguments["group_ids"] = effective_group_ids
+        return self._post(
+            self.url,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "search_memory_facts", "arguments": arguments},
+            },
+        )
+
+    @staticmethod
+    def _facts_from_result(result: Optional[dict]) -> List[dict]:
+        if not isinstance(result, dict):
+            return []
+        facts = result.get("facts", [])
+        if not facts:
+            data = result.get("data", {})
+            if isinstance(data, dict):
+                facts = data.get("facts", [])
+        return [fact for fact in facts if isinstance(fact, dict)]
+
+    def get_blast_radius_from_facts(self, pod_key: str, *, workload: str = "",
+                                    node_name: str = "") -> int:
+        """Blast radius from Graphiti relationship facts.
+
+        The seed graph has edges ``pod -[belongs_to]-> deployment`` and
+        ``pod -[runs_on]-> node``. Querying the deployment (``workload``) or
+        the node returns all sibling pods; subtracting the pod itself yields
+        the same fleet-impact signal as the topology fallback, but now sourced
+        from the knowledge graph.
+
+        Returns 0 when Graphiti is unreachable, the graph has no matching
+        facts, or no query key is available.
+        """
+        cache_key = (pod_key, workload, node_name)
+        cached = self._facts_cache.get(cache_key)
+        if cached is not None:
+            ts, radius = cached
+            if time.time() - ts < BLAST_RADIUS_CACHE_SECONDS:
+                return radius
+
+        counts: List[int] = []
+        for query in (node_name, workload):
+            query = (query or "").strip()
+            if not query:
+                continue
+            result = self.search_facts(query)
+            facts = self._facts_from_result(result)
+            source_uuids = {
+                fact.get("source_node_uuid")
+                for fact in facts
+                if fact.get("source_node_uuid")
+            }
+            if source_uuids:
+                counts.append(max(0, len(source_uuids) - 1))
+
+        radius = max(counts) if counts else 0
+        self._facts_cache[cache_key] = (time.time(), radius)
+        return radius
     def get_blast_radius(self, pod_key: str) -> int:
         """Get the blast radius (dependent count) for a pod.
 
@@ -313,6 +394,7 @@ class GraphitiMCPClient:
     def clear_cache(self) -> None:
         """Clear the blast radius cache."""
         self._cache.clear()
+        self._facts_cache.clear()
 
 
 # Backward compatibility alias
@@ -456,6 +538,7 @@ def topology_blast_radius(
     shared_node_pods: int = 0,
     known_dependencies: Optional[Dict[str, int]] = None,
     workload: str = "",
+    node_name: str = "",
 ) -> BlastRadiusResult:
     """Estimate a blast radius from observed cluster topology only.
 
@@ -516,6 +599,7 @@ def resolve_blast_radius(
     shared_node_pods: int = 0,
     known_dependencies: Optional[Dict[str, int]] = None,
     workload: str = "",
+    node_name: str = "",
 ) -> BlastRadiusResult:
     """Resolve a pod's blast radius: KG first, topology fallback second.
 
@@ -530,7 +614,12 @@ def resolve_blast_radius(
     """
     if kg_client is not None:
         try:
-            radius = int(kg_client.get_blast_radius(pod_key) or 0)
+            if hasattr(kg_client, "get_blast_radius_from_facts"):
+                radius = int(kg_client.get_blast_radius_from_facts(
+                    pod_key, workload=workload, node_name=node_name
+                ) or 0)
+            else:
+                radius = int(kg_client.get_blast_radius(pod_key) or 0)
         except Exception as e:  # noqa: BLE001 - KG must never break the caller
             logger.debug("KG blast-radius query failed for %s: %s", pod_key, e)
         else:

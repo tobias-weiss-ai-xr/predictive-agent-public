@@ -44,7 +44,7 @@ spec:
 
       containers:
         - name: operator
-          image: 172.25.24.36:5001/openedusuite-nix/predictive-agent:v4.4.3-nix
+          image: 172.25.24.36:5001/openedusuite-nix/predictive-agent:v4.4.4-nix
           imagePullPolicy: Always
 
           securityContext:

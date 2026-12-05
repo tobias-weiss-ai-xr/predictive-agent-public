@@ -489,6 +489,7 @@ def _resolve_blast_radius(
             shared_node_pods=shared,
             known_dependencies=kg_integration.get_known_service_dependencies(),
             workload=workload,
+            node_name=node_name,
         )
         return int(resolved.radius), str(resolved.source)
     except Exception:  # noqa: BLE001 - impact signal must never break the loop

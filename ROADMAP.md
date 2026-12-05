@@ -440,3 +440,24 @@ The v4.4.3 roll closes the R4 follow-ups:
 - **R5-T3 — Configurable KG endpoint.** `GRAPHITI_MCP_URL` / `GRAPHITI_AUTH`
   remain env-driven; a live Graphiti endpoint is still absent from this
   cluster, so `predictive_agent_kg_available` remains 0 until one is wired.
+
+## Hardening roll R6 (v4.4.4) — cluster-internal KG integration
+
+The v4.4.4 roll connects predictive-agent to the cluster-internal knowledge
+graph from `openEduSuite-meta` / `openEduSuite-hrz`, without the private
+`opendesk-knowledge` graph:
+
+- **R6-T1 — Deploy Graphiti MCP + FalkorDB.** The combined
+  `zepai/knowledge-graph-mcp` image runs FalkorDB and the Graphiti MCP server
+  in `openedusuite`. The service is addressed at
+  `http://openedusuite-graphiti-mcp.openedusuite.svc.cluster.local:8100/mcp`.
+- **R6-T2 — Host-header compatibility.** FastMCP DNS-rebinding protection
+  requires the loopback host header, so the client sends
+  `Host: localhost:8000` (configurable via `GRAPHITI_HOST_HEADER`).
+- **R6-T3 — Fact-edge blast radius.** `search_nodes` returns nodes without
+  incident edges; the client now queries `search_memory_facts` for
+  `pod -[belongs_to]-> deployment` and `pod -[runs_on]-> node`, subtracting
+  the pod itself. This feeds `SOURCE_KG` instead of relying on topology only.
+- **R6-T4 — Cluster graph seed.** A CronJob rebuilds the pod/deployment/node
+  graph from live Kubernetes pods and writes it to FalkorDB. It uses the
+  cluster-internal graph materials, not the private graph.
