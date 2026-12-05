@@ -155,6 +155,30 @@ class StateStore:
                 return {}
             return data if isinstance(data, dict) else {}
 
+
+    def _remediation_budget_file(self):
+        """Path for the persisted per-deployment remediation budget state."""
+        directory = os.path.dirname(self.state_model_file)
+        return os.path.join(directory, "remediation-budget.json")
+
+    def save_remediation_budget(self, data):
+        """Persist deployment-budget usage/holds atomically."""
+        with self._lock:
+            self._ensure_dir(self._remediation_budget_file())
+            self._atomic_write(self._remediation_budget_file(), data)
+
+    def load_remediation_budget(self):
+        """Load deployment-budget state; return None if missing/corrupt."""
+        path = self._remediation_budget_file()
+        with self._lock:
+            if not os.path.exists(path):
+                return None
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except (json.JSONDecodeError, OSError, ValueError):
+                return None
+            return data if isinstance(data, dict) else None
     @staticmethod
     def _ensure_dir(path):
         """Create the parent directory of ``path`` if it does not exist."""

@@ -14,7 +14,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-TAG="v4.4.0-nix"
+TAG="v4.4.1-nix"
 OUT="result-image"
 
 rm -rf "$OUT"

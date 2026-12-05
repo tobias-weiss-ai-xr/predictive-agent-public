@@ -401,3 +401,25 @@ implemented as well; Phase 5 remains review-gated — destructive self-rollback
 requires human approval and targets the last-good image only. Beyond the
 corpus list: canary the agent against a real cluster in dry-run mode to feed
 the shadow harness and calibration monitor real data.*
+
+## Hardening roll R4 (v4.4.1)
+
+The v4.4.1 roll adds durable restart-budget state and blast-radius provenance:
+
+- **R4-T1 — Persist per-deployment pod_restart budgets/holds.** The consumed
+  `POD_RESTART_MAX_PER_DEPLOYMENT` state is written to
+  `remediation-budget.json` and restored at startup, so a crash-loop
+  deployment is not restarted again after an operator restart.
+- **R4-T2 — Blast-radius provenance + KG availability.** `/metrics` exposes
+  `predictive_agent_kg_available` and
+  `predictive_agent_blast_radius_sources{source=...}`; `/posture` includes
+  `blast_radius_sources`, so a dead KG is distinguishable from a topology
+  fallback or a genuine zero.
+- **R4-T3 — Kyverno-compatible PVC opt-out.** The operator state PVC uses
+  `k8up.io/exclude: "true"` instead of `k8up.io/backup: "false"`, satisfying
+  the backup annotation policy while avoiding Multi-Attach.
+- **R4-T4 — Operator pod instance label.** The deployment pod template carries
+  `app.kubernetes.io/instance: openedusuite-predictive-agent`.
+
+The logging-sidecar policy remains an audit warning because the operator logs
+directly to stdout; that is a policy exception, not a rollout blocker.

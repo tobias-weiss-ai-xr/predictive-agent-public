@@ -7,7 +7,7 @@ from typing import Optional
 # ─── Core ────────────────────────────────────────────────────────────────────
 OPERATOR_NAME = os.environ.get("OPERATOR_NAME", "predictive-agent")
 OPERATOR_NAMESPACE = os.environ.get("OPERATOR_NAMESPACE", "predictive-agent")
-OPERATOR_VERSION = os.environ.get("OPERATOR_VERSION", "4.4.0")
+OPERATOR_VERSION = os.environ.get("OPERATOR_VERSION", "4.4.1")
 WATCH_NAMESPACES = os.environ.get(
     "OPERATOR_WATCH_NAMESPACES", "openedusuite,default,llm"
 ).split(",")

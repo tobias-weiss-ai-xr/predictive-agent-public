@@ -1737,6 +1737,12 @@ def persist_state(ctx: ReconcileContext, state_saves: int) -> int:
                 ctx.state_store.save_action_history(action_history)
                 # Keep the in-memory log bounded too, not only the file.
                 ctx.remediation_manager.context.remediation_log = action_history
+                # Persist per-deployment pod_restart budget usage/holds so the
+                # bounded-restart policy survives restarts and redeploys.
+                ctx.state_store.save_remediation_budget({
+                    "deployment_budgets": ctx.remediation_manager.deployment_budget_usage(),
+                    "budget_holds": ctx.remediation_manager.budget_holds,
+                })
             except Exception as e:  # noqa: BLE001
                 logger.error("Failed to persist action history: %s", e)
                 _get_self_health(ctx)[0].report(

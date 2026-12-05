@@ -972,6 +972,32 @@ class RemediationManager:
             for (ns, dep, name), used in sorted(self._deployment_budgets.items())
         }
 
+
+    def restore_deployment_budgets(self, data, *, holds: int = 0) -> int:
+        """Restore persisted per-deployment budget usage after a restart.
+
+        ``data`` is the serialized ``deployment_budget_usage()`` mapping:
+        ``"namespace/deployment/action" -> used``. Keys are parsed back into
+        tuples. Invalid entries are ignored; a malformed value is clamped to 0.
+        Returns the number of restored budget keys.
+        """
+        restored = 0
+        if not isinstance(data, dict):
+            return restored
+        for key, used in data.items():
+            if not isinstance(key, str):
+                continue
+            parts = key.split("/", 2)
+            if len(parts) != 3:
+                continue
+            try:
+                value = int(used)
+            except (TypeError, ValueError):
+                continue
+            self._deployment_budgets[tuple(parts)] = max(0, value)
+            restored += 1
+        self.budget_holds = max(0, int(holds or 0))
+        return restored
     def reset_deployment_budgets(self) -> None:
         """Clear all per-deployment budget usage (operator / test re-arm)."""
         self._deployment_budgets.clear()

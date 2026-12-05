@@ -435,6 +435,7 @@ def _start_http_server() -> Any:
         notifier=_notifier,
         backtester=_backtester,
         policy_engine=_policy_engine,
+        kg_client=_kg_client,
     )
 
 

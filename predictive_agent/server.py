@@ -56,6 +56,7 @@ class _ServerState:
         "notifier",
         "backtester",
         "policy_engine",
+        "kg_client",
         "reconcile_count",
         "reconcile_duration",
         "at_risk_count",
@@ -77,6 +78,7 @@ class _ServerState:
         self.notifier = None
         self.backtester = None
         self.policy_engine = None
+        self.kg_client = None
         self.reconcile_count = 0
         self.reconcile_duration = 0.0
         self.at_risk_count = 0
@@ -411,6 +413,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             entry["max_risk"] = round(entry["max_risk"], 4)
             entry["mean_risk"] = round(risk_sum / entry["pods"], 4) if entry["pods"] else 0.0
 
+        sources: dict = {}
+        if _context.state_model is not None:
+            for tracker in getattr(_context.state_model, "pods", {}).values():
+                src = str(getattr(tracker, "blast_radius_source", "") or "none")
+                sources[src] = sources.get(src, 0) + 1
         hotspots = [p for p in at_risk if p["blast_radius"] > 0]
         hotspots.sort(key=lambda p: (p["blast_radius"], p["risk_score"]), reverse=True)
         top_risk = sorted(at_risk, key=lambda p: (p["risk_score"], p["blast_radius"]),
@@ -427,6 +434,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             "blast_radius_hotspots": hotspots[:limit],
             "top_risk": top_risk[:limit],
             "top_actions": top_actions,
+            "blast_radius_sources": sources,
             "generated_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -518,6 +526,23 @@ class RequestHandler(BaseHTTPRequestHandler):
         lines.append('predictive_agent_risk_score_bucket{le="+Inf"} ' + str(len(risk_values)))
         lines.append(f"predictive_agent_risk_score_sum {sum(risk_values):.4f}")
         lines.append(f"predictive_agent_risk_score_count {len(risk_values)}")
+        # Knowledge-graph availability + blast-radius provenance. A dead KG
+        # and a topology fallback must not look like an authoritative radius.
+        kg_available = 1 if _context.kg_client is not None else 0
+        lines.extend([
+            "# HELP predictive_agent_kg_available Whether the knowledge-graph client is wired",
+            "# TYPE predictive_agent_kg_available gauge",
+            f"predictive_agent_kg_available {kg_available}",
+            "# HELP predictive_agent_blast_radius_sources Count of tracked pods by blast-radius source",
+            "# TYPE predictive_agent_blast_radius_sources gauge",
+        ])
+        source_counts: dict = {}
+        if sm is not None:
+            for tracker in pods_snapshot.values():
+                src = str(getattr(tracker, "blast_radius_source", "") or "none")
+                source_counts[src] = source_counts.get(src, 0) + 1
+        for src, count in sorted(source_counts.items()):
+            lines.append(f"predictive_agent_blast_radius_sources{{source=\"{src}\"}} {count}")
         # Per-pod detailed metrics (CPU trend, memory trend, restart count, state, confidence)
         if sm is not None:
             lines.append("# HELP predictive_agent_pod_cpu_trend Per-pod CPU trend (millicores/min)")
@@ -1397,7 +1422,7 @@ class HTTPServer(ThreadingHTTPServer):
 def start_server(metrics_port, health_port, state_model=None, predictor=None,
                  cache=None, reconcile_callback=None, history=None,
                  remediation_manager=None, notifier=None, backtester=None,
-                 policy_engine=None):
+                 policy_engine=None, kg_client=None):
     """Start the metrics/API and health HTTP servers.
 
     Args:
@@ -1427,6 +1452,7 @@ def start_server(metrics_port, health_port, state_model=None, predictor=None,
     _context.alert_feed = getattr(main, "_alert_feed", None)
     _context.backtester = backtester
     _context.policy_engine = policy_engine
+    _context.kg_client = kg_client
     _context.start_time = time.time()
 
     # Metrics and API server (use HTTPServer subclass with allow_reuse_address)

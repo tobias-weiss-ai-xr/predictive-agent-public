@@ -834,7 +834,7 @@ wheels = [
 
 [[package]]
 name = "predictive-agent"
-version = "4.4.0"
+version = "4.4.1"
 source = { editable = "." }
 dependencies = [
     { name = "psutil" },

@@ -100,6 +100,19 @@ def initialize_components(runtime: str, hooks: BootstrapHooks) -> ComponentSet:
             )
     except Exception as e:  # noqa: BLE001 - history restore must not abort startup
         logger.warning("Could not restore action history: %s", e)
+    # Restore per-deployment pod_restart budget state so a consumed budget
+    # does not silently reset after an operator restart (the old in-memory-only
+    # state allowed a crash-loop deployment to be restarted again immediately).
+    try:
+        loaded_budget = state_store.load_remediation_budget()
+        if loaded_budget is not None:
+            restored = remediation_manager.restore_deployment_budgets(
+                loaded_budget.get("deployment_budgets", {}),
+                holds=int(loaded_budget.get("budget_holds", 0) or 0),
+            )
+            logger.info("Restored %d deployment-budget entries from state store", restored)
+    except Exception as e:  # noqa: BLE001 - budget restore must not abort startup
+        logger.warning("Could not restore deployment budgets: %s", e)
     # In Docker-native mode the restart action talks to the Docker socket; in
     # Kubernetes mode it shells out to kubectl. Both are registered under the
     # planner name "pod_restart" so the decision layer is runtime-agnostic.
