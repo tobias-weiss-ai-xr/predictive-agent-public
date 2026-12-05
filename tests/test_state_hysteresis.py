@@ -2,7 +2,7 @@
 
 Regression for the production rabbitmq flap — a pod hovering at the
 DEGRADED/HEALTHY boundary reclassified every reconcile cycle (~10 min on
-edge-node), flapping alerts. A committed state change now requires
+legion), flapping alerts. A committed state change now requires
 `STATE_HYSTERESIS` consecutive agreeing classifications.
 """
 

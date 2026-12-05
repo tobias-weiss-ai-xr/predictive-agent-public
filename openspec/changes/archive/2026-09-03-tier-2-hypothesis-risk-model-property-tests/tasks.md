@@ -18,4 +18,4 @@
 ### 3. CI & completion
 - [x] 3.1 Add Hypothesis step to `.github/workflows/ci.yml` `quality` job (report-only)
 - [x] 3.2 Full suite green (1393 + new); ruff + mypy clean
-- [x] 3.3 `openspec validate` passes; commit + push + sync edge-node (117 green on-node)
+- [x] 3.3 `openspec validate` passes; commit + push + sync legion (117 green on-node)

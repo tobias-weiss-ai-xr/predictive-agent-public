@@ -29,6 +29,12 @@ from predictive_agent.remediator import (
 )
 from predictive_agent.server import start_server
 from predictive_agent.state_model import StateModel
+from tests.server_port_helpers import ServerPorts, reserve_port_pair
+
+# Ephemeral (metrics, health) ports published by the class-scoped
+# ``server_with_remediation`` fixture, so concurrent runs never fight over a
+# fixed port (see tests/server_port_helpers.py).
+PORTS = ServerPorts()
 
 
 @pytest.fixture
@@ -104,21 +110,24 @@ class TestServerRemediationEndpoints:
         )
         sm = StateModel()
         pred = Predictor(risk_threshold=0.7)
+        PORTS.metrics, PORTS.health = reserve_port_pair()
         server = start_server(
-            metrics_port=18120,
-            health_port=18121,
+            metrics_port=PORTS.metrics,
+            health_port=PORTS.health,
             state_model=sm,
             predictor=pred,
             remediation_manager=rem_mgr,
             notifier=notifier,
         )
-        yield server
-        server.shutdown()
+        try:
+            yield server
+        finally:
+            server.shutdown()
 
     def test_get_remediate(self, server_with_remediation):
         """Test GET /remediate returns config and stats."""
         import urllib.request
-        with urllib.request.urlopen("http://127.0.0.1:18120/remediate") as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORTS.metrics}/remediate") as resp:
             data = json.loads(resp.read())
         assert "dry_run" in data
         assert data["dry_run"] is True
@@ -133,13 +142,14 @@ class TestServerRemediationEndpoints:
         from predictive_agent.server import _context
         saved_rem = _context.remediation_manager
         sm = StateModel()
+        metrics_port, health_port = reserve_port_pair()
         server = start_server(
-            metrics_port=18122, health_port=18123,
+            metrics_port=metrics_port, health_port=health_port,
             state_model=sm, predictor=None,
         )
         try:
             import urllib.request
-            with urllib.request.urlopen("http://127.0.0.1:18122/remediate") as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{metrics_port}/remediate") as resp:
                 data = json.loads(resp.read())
             assert data["status"] == "disabled"
         finally:
@@ -149,7 +159,7 @@ class TestServerRemediationEndpoints:
     def test_get_notifications(self, server_with_remediation):
         """Test GET /notifications returns notification history."""
         import urllib.request
-        with urllib.request.urlopen("http://127.0.0.1:18120/notifications") as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORTS.metrics}/notifications") as resp:
             data = json.loads(resp.read())
         assert "notifications" in data
         assert "total" in data
@@ -159,7 +169,7 @@ class TestServerRemediationEndpoints:
         import urllib.request
         payload = json.dumps({"pod_name": "nonexistent/pod", "risk_score": 0.85}).encode()
         req = urllib.request.Request(
-            "http://127.0.0.1:18120/remediate",
+            f"http://127.0.0.1:{PORTS.metrics}/remediate",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -174,7 +184,7 @@ class TestServerRemediationEndpoints:
         import urllib.request
         payload = json.dumps({"risk_score": 0.85}).encode()
         req = urllib.request.Request(
-            "http://127.0.0.1:18120/remediate",
+            f"http://127.0.0.1:{PORTS.metrics}/remediate",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -187,7 +197,7 @@ class TestServerRemediationEndpoints:
     def test_metrics_include_remediation(self, server_with_remediation):
         """Test that /metrics includes remediation metrics."""
         import urllib.request
-        with urllib.request.urlopen("http://127.0.0.1:18120/metrics") as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORTS.metrics}/metrics") as resp:
             text = resp.read().decode()
         assert "predictive_agent_remediation_actions_total" in text
         assert "predictive_agent_remediation_dry_run_total" in text
@@ -197,13 +207,14 @@ class TestServerRemediationEndpoints:
         from predictive_agent.server import _context
         saved_rem = _context.remediation_manager
         sm = StateModel()
+        metrics_port, health_port = reserve_port_pair()
         server = start_server(
-            metrics_port=18124, health_port=18125,
+            metrics_port=metrics_port, health_port=health_port,
             state_model=sm, predictor=None,
         )
         try:
             import urllib.request
-            with urllib.request.urlopen("http://127.0.0.1:18124/metrics") as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{metrics_port}/metrics") as resp:
                 text = resp.read().decode()
             # Should still have basic metrics
             assert "predictive_agent_pods_tracked" in text

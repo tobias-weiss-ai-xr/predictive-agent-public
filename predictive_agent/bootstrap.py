@@ -85,6 +85,21 @@ def initialize_components(runtime: str, hooks: BootstrapHooks) -> ComponentSet:
 
     # ─── Initialize remediation (REM-8) ───────────────────────────────
     remediation_manager = hooks.create_remediation_manager()
+    # Restore bounded action history from the PVC so /actions and
+    # /remediation-log remain audit-visible after an operator restart.
+    try:
+        loaded_actions = state_store.load_action_history()
+        if isinstance(loaded_actions, list) and loaded_actions:
+            remediation_manager.context.remediation_log = loaded_actions[
+                -config.ACTION_HISTORY_MAX:
+            ]
+            logger.info(
+                "Restored %d action-history entries from %s",
+                len(remediation_manager.context.remediation_log),
+                config.ACTION_HISTORY_FILE,
+            )
+    except Exception as e:  # noqa: BLE001 - history restore must not abort startup
+        logger.warning("Could not restore action history: %s", e)
     # In Docker-native mode the restart action talks to the Docker socket; in
     # Kubernetes mode it shells out to kubectl. Both are registered under the
     # planner name "pod_restart" so the decision layer is runtime-agnostic.

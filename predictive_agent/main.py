@@ -76,6 +76,8 @@ _remediation_manager: Optional[RemediationManager] = None
 # Optional AlertWatch feed (Alertmanager/Prometheus correlation). None when
 # ALERT_FEED_ENABLED=false.
 _alert_feed: Optional[Any] = None
+# Optional LokiLogFeed (LogQL error sweep). None when LOKI_ENABLED=false.
+_loki_feed: Optional[Any] = None
 _notifier: Optional[NotificationManager] = None
 _llm_calls = 0
 _llm_errors = 0
@@ -155,11 +157,43 @@ def _ensure_alert_feed():
     return _alert_feed
 
 
+def _ensure_loki_feed():
+    """Return the module-level LokiLogFeed, constructing it from config when
+    missing. Mirrors ``_ensure_alert_feed``: single source of truth shared by
+    the reconcile cycle and the HTTP API. Never raises.
+    """
+    global _loki_feed
+    if _loki_feed is not None:
+        return _loki_feed
+    if not config.LOKI_ENABLED:
+        return None
+    try:
+        from predictive_agent.loki_feed import LokiLogFeed
+
+        _loki_feed = LokiLogFeed(
+            loki_url=config.LOKI_URL,
+            window=config.LOKI_QUERY_WINDOW,
+            pattern=config.LOKI_ERROR_PATTERN,
+            threshold=config.LOKI_POD_ERROR_THRESHOLD,
+            boost=config.LOKI_RISK_BOOST,
+            timeout_s=config.LOKI_TIMEOUT_S,
+            top_k=config.LOKI_TOP_K,
+        )
+        logger.info(
+            "LokiLogFeed: feed constructed from config (ensure) mod=%s", __file__
+        )
+    except Exception as e:  # noqa: BLE001 - never break the loop on feed errors
+        logger.warning("LokiLogFeed init failed: %s", e)
+        _loki_feed = None
+    return _loki_feed
+
+
 def _build_context() -> "phases.ReconcileContext":
     """Bundle current globals into a phase context (late binding: the
     hooks are resolved from THIS module's namespace at call time, so
     patch("predictive_agent.main.<hook>") keeps intercepting)."""
     _ensure_alert_feed()
+    _ensure_loki_feed()
     return phases.ReconcileContext(
         state_model=_state_model,
         predictor=_predictor,
@@ -181,6 +215,7 @@ def _build_context() -> "phases.ReconcileContext":
         last_plan_notify=_last_plan_notify,
         last_autonomy_notify=_last_autonomy_notify,
         alert_feed=_alert_feed,
+        loki_feed=_loki_feed,
         detect_runtime=detect_runtime,
         discover_docker_containers=discover_docker_containers,
         collect_docker_metrics=_collect_docker_container_metrics,
@@ -265,6 +300,21 @@ def reconcile() -> Dict[str, Any]:
                     ),
                 )
         except Exception:  # noqa: BLE001 - feed/notify must never break the loop
+            pass
+
+    # LokiLogFeed: run the LogQL error sweep once per cycle (opt-in; the feed
+    # never raises and keeps its last data on failure).
+    loki_feed = _ensure_loki_feed()
+    if loki_feed is not None:
+        logger.info(
+            "LokiLogFeed cycle refresh: feed=%s mod=%s mid=%s",
+            id(loki_feed),
+            __file__,
+            id(sys.modules[__name__]),
+        )
+        try:
+            loki_feed.refresh()
+        except Exception:  # noqa: BLE001 - feed must never break the loop
             pass
 
     collector_state = collected.collector_state
@@ -411,7 +461,7 @@ def main() -> None:
     """Main entry point — initialize state, start server, run reconcile loop."""
     global _state_model, _predictor, _state_store, _server
     global _remediation_manager, _notifier, _kg_client, _backtester, _llm_analyzer
-    global _policy_engine, _alert_feed
+    global _policy_engine, _alert_feed, _loki_feed
 
     _setup_logging()
     logger.info("=== %s v%s starting ===", config.OPERATOR_NAME, config.OPERATOR_VERSION)
@@ -480,6 +530,28 @@ def main() -> None:
         except Exception as e:  # noqa: BLE001 - never break startup on feed errors
             logger.warning("AlertWatch init failed: %s", e)
             _alert_feed = None
+
+    # LokiLogFeed (opt-in): LogQL error sweep feeding per-pod risk boost.
+    if config.LOKI_ENABLED:
+        try:
+            from predictive_agent.loki_feed import LokiLogFeed
+            _loki_feed = LokiLogFeed(
+                loki_url=config.LOKI_URL,
+                window=config.LOKI_QUERY_WINDOW,
+                pattern=config.LOKI_ERROR_PATTERN,
+                threshold=config.LOKI_POD_ERROR_THRESHOLD,
+                boost=config.LOKI_RISK_BOOST,
+                timeout_s=config.LOKI_TIMEOUT_S,
+                top_k=config.LOKI_TOP_K,
+            )
+            logger.info(
+                "LokiLogFeed enabled: url=%s window=%s threshold=%d boost=%.2f",
+                config.LOKI_URL, config.LOKI_QUERY_WINDOW,
+                config.LOKI_POD_ERROR_THRESHOLD, config.LOKI_RISK_BOOST,
+            )
+        except Exception as e:  # noqa: BLE001 - never break startup on feed errors
+            logger.warning("LokiLogFeed init failed: %s", e)
+            _loki_feed = None
     _llm_analyzer = components.llm_analyzer
 
     # Start HTTP server

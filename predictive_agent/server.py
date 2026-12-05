@@ -144,14 +144,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(data.encode())
 
     # ── Routing ──────────────────────────────────────────────────────────────
-    def _query_int(self, name, default):
-        """Read an integer query parameter, clamped to a sane 1..100 range."""
+    def _query_int(self, name, default, max_value=100):
+        """Read an integer query parameter, clamped to 1..max_value."""
         raw = parse_qs(urlparse(self.path).query).get(name, [None])[0]
         try:
             value = int(raw)  # type: ignore[arg-type]
         except (TypeError, ValueError):
             return default
-        return max(1, min(value, 100))
+        return max(1, min(value, max_value))
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -189,6 +189,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_response(self._remediate_get())
         elif path == "/remediation-log":
             self._send_response(self._remediation_log_get())
+        elif path == "/actions":
+            self._send_response(self._actions_get())
         elif path == "/remediation/state":
             self._send_response(self._remediation_state_get())
         elif path == "/plan":
@@ -315,6 +317,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "Fleet posture: namespace risk concentration, blast-radius "
                 "hotspots, top at-risk pods.",
                 empty_schema, lambda args: self._posture_dict()),
+            "get_actions": Tool(
+                "get_actions",
+                "Persistent structured remediation action history (/actions).",
+                empty_schema, lambda args: self._actions_dict()),
             "get_state": Tool(
                 "get_state",
                 "Per-pod StateModel tracker snapshot (state, memory/cpu pct, hysteresis).",
@@ -573,6 +579,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         rem = _context.remediation_manager
         if rem is not None:
             stats = rem.get_stats()
+            outcomes = stats.get("outcomes", {})
             lines.extend([
                 "# HELP predictive_agent_remediation_actions_total Total remediation actions",
                 "# TYPE predictive_agent_remediation_actions_total counter",
@@ -586,6 +593,27 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "# HELP predictive_agent_remediation_dry_run_total Dry-run remediation actions",
                 "# TYPE predictive_agent_remediation_dry_run_total counter",
                 f"predictive_agent_remediation_dry_run_total {stats['dry_run_actions']}",
+                # Honest outcome accounting (P1): each decision class is exposed
+                # separately; failed counts only actual execution failures, and
+                # skipped is NOT folded into failed.
+                "# HELP predictive_agent_remediation_acted_total Remediation actions that acted",
+                "# TYPE predictive_agent_remediation_acted_total counter",
+                f"predictive_agent_remediation_acted_total {outcomes.get('acted', 0)}",
+                "# HELP predictive_agent_remediation_skipped_total Remediation decisions that were skipped",
+                "# TYPE predictive_agent_remediation_skipped_total counter",
+                f"predictive_agent_remediation_skipped_total {outcomes.get('skipped', 0)}",
+                "# HELP predictive_agent_remediation_held_total Remediation actions held by policy",
+                "# TYPE predictive_agent_remediation_held_total counter",
+                f"predictive_agent_remediation_held_total {outcomes.get('held', 0)}",
+                "# HELP predictive_agent_remediation_canary_total Remediation decisions in canary",
+                "# TYPE predictive_agent_remediation_canary_total counter",
+                f"predictive_agent_remediation_canary_total {outcomes.get('canary', 0)}",
+                "# HELP predictive_agent_remediation_widened_total Remediation canaries widened to full",
+                "# TYPE predictive_agent_remediation_widened_total counter",
+                f"predictive_agent_remediation_widened_total {outcomes.get('widened', 0)}",
+                "# HELP predictive_agent_remediation_reverted_total Remediation actions reverted",
+                "# TYPE predictive_agent_remediation_reverted_total counter",
+                f"predictive_agent_remediation_reverted_total {outcomes.get('reverted', 0)}",
             ])
             # Binary observability metric: predictive_remediation_total{action, outcome}
             from predictive_agent.remediator import get_remediation_metrics
@@ -721,6 +749,87 @@ class RequestHandler(BaseHTTPRequestHandler):
             "dry_run": rem.dry_run,
             "total": len(remediation_log),
             "remediation_log": remediation_log,
+        }
+
+    def _actions_get(self):
+        """GET /actions — filtered, persistent structured remediation history.
+
+        Query params: limit, offset, action, outcome, namespace, target, since.
+        ``since`` is an ISO-8601 prefix comparison (lexical for UTC ISO strings).
+        The full bounded history is filtered *before* limit/offset pagination, so
+        older entries matching a filter stay reachable without raising limit.
+        """
+        qs = parse_qs(urlparse(self.path).query)
+        limit = self._query_int("limit", 100, max_value=config.ACTION_HISTORY_MAX)
+        offset = self._query_offset()
+        return self._actions_dict(
+            limit=limit,
+            offset=offset,
+            action=qs.get("action", [None])[0],
+            outcome=qs.get("outcome", [None])[0],
+            namespace=qs.get("namespace", [None])[0],
+            target=qs.get("target", [None])[0],
+            since=qs.get("since", [None])[0],
+        )
+
+    def _query_offset(self) -> int:
+        """Read the ``offset`` query parameter clamped to >= 0 (default 0)."""
+        raw = parse_qs(urlparse(self.path).query).get("offset", [None])[0]
+        try:
+            return max(0, int(raw))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0
+
+    def _actions_dict(self, limit=100, offset=0, action=None, outcome=None,
+                      namespace=None, target=None, since=None):
+        rem = _context.remediation_manager
+        if rem is None:
+            return {
+                "status": "disabled",
+                "message": "Remediation not initialized",
+                "actions": [],
+                "total": 0,
+                "limit": limit,
+                "offset": 0,
+            }
+        limit = max(1, min(int(limit), config.ACTION_HISTORY_MAX))
+        try:
+            offset = max(0, int(offset))
+        except (TypeError, ValueError):
+            offset = 0
+        # Fetch the *full* bounded history and filter it before applying
+        # limit/offset, so outcome/action/namespace filters surface older
+        # entries that would otherwise be truncated away by ``limit``.
+        entries = rem.get_remediation_log(limit=None)
+        filtered = []
+        for entry in entries:
+            if action and entry.get("action") != action:
+                continue
+            if outcome and entry.get("outcome") != outcome:
+                continue
+            if namespace and entry.get("namespace") != namespace:
+                continue
+            if target and entry.get("target") != target:
+                continue
+            if since and entry.get("timestamp", "") < since:
+                continue
+            filtered.append(entry)
+        # ``total`` is the *full* filtered count, independent of pagination.
+        total = len(filtered)
+        # Paginate newest-first: offset 0 is the most recent page, walking
+        # backwards with increasing offset reaches older matching entries.
+        page = list(reversed(filtered))[offset:offset + limit]
+        return {
+            "status": "enabled" if not rem.dry_run else "dry_run",
+            "dry_run": rem.dry_run,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "filters": {
+                "action": action, "outcome": outcome,
+                "namespace": namespace, "target": target, "since": since,
+            },
+            "actions": page,
         }
 
     def _remediation_state_get(self):

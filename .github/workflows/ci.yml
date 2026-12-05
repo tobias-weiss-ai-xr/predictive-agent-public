@@ -10,12 +10,19 @@ on:
 jobs:
   lint:
     # Quality gates: ruff (lint) + mypy (types) on the package.
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Set up venv (Homebrew Python 3.12)
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Ensure Rust toolchain (libcst builds from source on Intel macOS)
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install
         run: |
           python -m pip install --upgrade pip
@@ -27,12 +34,23 @@ jobs:
 
   quality:
     # Tier-2 quality gates: static analysis (bandit) + dependency vulns (pip-audit).
-    runs-on: ubuntu-latest
+    # Hard gates since 2026-09-17: verified 0 findings on main (bandit exit 0,
+    # pip-audit "No known vulnerabilities found"; the old `pip-audit -p .` flag
+    # was invalid and silently skipped under continue-on-error).
+    # then flipped to required so the gates protect main.
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Set up Python (Homebrew 3.12 + venv)
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Ensure Rust toolchain (libcst builds from source on Intel macOS)
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install
         run: |
           python -m pip install --upgrade pip
@@ -43,21 +61,38 @@ jobs:
         run: pip-audit .
       - name: Hypothesis property tests (risk model invariants)
         run: python -m pytest -q tests/test_risk_model_properties.py
-
   test:
-    runs-on: ubuntu-latest
+    # Self-hosted local runner (mac-runner-3 on the dev Mac): avoids the
+    # GitHub-hosted runner billing block that was failing every job at start.
+    runs-on: self-hosted
     strategy:
       matrix:
         python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
+
+      # actions/setup-python cannot be used on this runner: its macOS install
+      # script hardcodes AGENT_TOOLSDIRECTORY=/Users/runner/hostedtoolcache,
+      # which we cannot create without root. The runner has Homebrew Python
+      # 3.11/3.12 — build a per-run venv from those instead.
+      - name: Set up Python ${{ matrix.python-version }} (Homebrew + venv)
+        run: |
+          PY=python${{ matrix.python-version }}
+          "$PY" --version
+          "$PY" -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure Rust toolchain (libcst builds from source on Intel macOS)
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
+
       - name: Run tests (coverage-gated)
         run: python -m pytest -q --cov=predictive_agent --cov-report=term
         env:
@@ -73,18 +108,29 @@ jobs:
   mutation-nightly:
     # Nightly mutation check on the safety-critical scoring/remediation core.
     # Too slow for per-PR; a kill-rate floor catches assertion rot early.
-    runs-on: ubuntu-latest
+    # Gate: kill rate must not regress below the 2026-09 baseline.
+    runs-on: self-hosted
     if: github.event_name == 'schedule'
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Set up Python (Homebrew 3.12 + venv)
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Ensure Rust toolchain (libcst builds from source on Intel macOS)
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]" mutmut
       - name: Run mutation campaigns (scoring core + remediator)
+        # Kill-rate floor: campaign script exits 1 below it. 53% = the
+        # 2026-09 baseline after the remediator killer battery; raise as
+        # campaigns mature.
         run: bash scripts/mutation-campaign.sh
         env:
           MUTATION_MIN_KILL_RATE: "53"

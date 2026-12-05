@@ -102,6 +102,26 @@ def test_bootstrap_persisted_state_loaded():
     store.load_markov.assert_called_once()
 
 
+def test_bootstrap_restores_action_history():
+    entries = [
+        {"action": "pod_restart", "target": "ns/p1", "outcome": "acted"},
+        {"action": "rollout_restart", "target": "ns/dep", "outcome": "skipped"},
+    ]
+    store = MagicMock()
+    store.load_markov.return_value = "markov-chain"
+    store.load_decision_model.return_value = None
+    store.load_q_table.return_value = None
+    store.load_action_history.return_value = entries
+    mgr = MagicMock(rl_policy=None, get_stats=lambda: {"registered_actions": 5})
+    mgr.context = MagicMock()
+    hooks = _make_hooks(
+        state_store_cls=lambda **kw: store,
+        create_remediation_manager=lambda: mgr,
+    )
+    _cs = bootstrap.initialize_components("kubernetes", hooks)
+    assert mgr.context.remediation_log == entries
+
+
 def test_bootstrap_llm_backend_ollama():
     # Patch the lazy imports inside _initialize_llm_analyzer via the llm mod.
     import predictive_agent.llm as llm_mod

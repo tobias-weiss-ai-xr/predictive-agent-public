@@ -50,6 +50,22 @@ MAX_HISTORY_RECORDS = int(os.environ.get("BACKTEST_MAX_HISTORY", "10000"))
 # once backtest-history.jsonl reached 1.8 GB (whole file loaded at start).
 MAX_HISTORY_FILE_BYTES = int(os.environ.get("BACKTEST_HISTORY_MAX_MB", "256")) * 1024 * 1024
 
+# Stratified positive reservoir (env BACKTEST_POSITIVE_RESERVOIR, default
+# 1000): a bounded set of actual_failure=True outcomes (and the predictions
+# that match them) that is protected from the newest-N trim. The newest-N cap
+# alone is blind to class: a burst of real failures followed by >MAX_HISTORY
+# healthy records erases every positive sample and /backtest reports
+# positive_samples=0 / validated_on_failures=False even though the model DID
+# see failures. The reservoir keeps the positive stratum alive without
+# unbounded growth — total in-memory records stay within MAX_HISTORY_RECORDS.
+MAX_POSITIVE_RESERVOIR = int(os.environ.get("BACKTEST_POSITIVE_RESERVOIR", "1000"))
+
+# Matching window (seconds) used when pairing predictions with protected
+# failure outcomes for the reservoir. Mirrors evaluate()'s default time_window
+# so a protected prediction/outcome pair the evaluator would match is the pair
+# the reservoir keeps.
+POSITIVE_MATCH_WINDOW = 3600.0
+
 
 @dataclass
 class PredictionRecord:
@@ -139,6 +155,16 @@ class Backtester:
         self.history_file = history_file
         self._predictions: list[PredictionRecord] = []
         self._outcomes: list[OutcomeRecord] = []
+        # Stratified positive reservoir: bounded lists of actual_failure=True
+        # outcomes and the predictions that pair with them. These are protected
+        # from the newest-N trim so a healthy stretch does not erase all
+        # positive evidence (see MAX_POSITIVE_RESERVOIR).
+        self._positive_outcomes: list[OutcomeRecord] = []
+        self._positive_predictions: list[PredictionRecord] = []
+        # pod_key -> timestamp of the most recently protected failure, so a
+        # prediction recorded AFTER its failure outcome can still be matched
+        # into the reservoir in O(1) instead of scanning per prediction.
+        self._latest_failure_by_pod: dict[str, float] = {}
         self._load_history()
 
     def record_prediction(
@@ -167,9 +193,13 @@ class Backtester:
             cpu_trend=cpu_trend,
         )
         self._predictions.append(record)
-        # Cap in-memory history to prevent unbounded growth
-        if len(self._predictions) > MAX_HISTORY_RECORDS:
-            self._predictions = self._predictions[-MAX_HISTORY_RECORDS:]
+        # A prediction recorded right after its failure outcome must still be
+        # able to join the positive reservoir (O(1) lookup).
+        failure_at = self._latest_failure_by_pod.get(pod_key)
+        if failure_at is not None and abs(record.timestamp - failure_at) <= POSITIVE_MATCH_WINDOW:
+            self._reserve_prediction(record)
+        # Enforce the in-memory caps while protecting the positive reservoir.
+        self._prune_predictions()
         self._append_to_file("prediction", record)
 
     def record_outcome(
@@ -203,9 +233,15 @@ class Backtester:
             state=state,
         )
         self._outcomes.append(record)
-        # Cap in-memory history to prevent unbounded growth
-        if len(self._outcomes) > MAX_HISTORY_RECORDS:
-            self._outcomes = self._outcomes[-MAX_HISTORY_RECORDS:]
+        if record.actual_failure:
+            # Protect the genuine positive: remember it in the bounded reservoir
+            # (and the prediction that would pair with it) so a later healthy
+            # flood cannot erase this failure from the backtest evidence.
+            self._latest_failure_by_pod[pod_key] = record.timestamp
+            self._reserve_outcome(record)
+            self._reserve_matching_predictions(record)
+        # Enforce the in-memory caps while protecting the positive reservoir.
+        self._prune_outcomes()
         self._append_to_file("outcome", record)
 
     @staticmethod
@@ -453,6 +489,92 @@ class Backtester:
         """Clear in-memory history (does not delete file)."""
         self._predictions.clear()
         self._outcomes.clear()
+        self._positive_outcomes.clear()
+        self._positive_predictions.clear()
+        self._latest_failure_by_pod.clear()
+
+    def _reserve_outcome(self, record: OutcomeRecord) -> None:
+        """Add an actual-failure outcome to the bounded positive reservoir,
+        dropping the oldest failure beyond ``MAX_POSITIVE_RESERVOIR``."""
+        self._positive_outcomes.append(record)
+        if len(self._positive_outcomes) > MAX_POSITIVE_RESERVOIR:
+            del self._positive_outcomes[: len(self._positive_outcomes) - MAX_POSITIVE_RESERVOIR]
+
+    def _reserve_prediction(self, record: PredictionRecord) -> None:
+        """Add a prediction to the bounded positive-prediction reservoir."""
+        self._positive_predictions.append(record)
+        if len(self._positive_predictions) > MAX_POSITIVE_RESERVOIR:
+            del self._positive_predictions[: len(self._positive_predictions) - MAX_POSITIVE_RESERVOIR]
+
+    def _reserve_matching_predictions(self, outcome: OutcomeRecord) -> None:
+        """Protect the prediction that pairs with a recorded failure outcome so
+        the evaluator can still form a positive sample after a healthy flood.
+
+        Matches by ``pod_key`` within ``POSITIVE_MATCH_WINDOW`` seconds (the
+        same window :meth:`evaluate` uses) and keeps the single nearest
+        prediction — enough for one genuine positive per protected failure
+        without bloating the reservoir. Predictions recorded *after* the
+        failure are covered by :meth:`record_prediction`'s
+        ``_latest_failure_by_pod`` lookup.
+        """
+        best: Optional[PredictionRecord] = None
+        best_dt = POSITIVE_MATCH_WINDOW + 1.0
+        for pred in self._predictions:
+            if pred.pod_key != outcome.pod_key:
+                continue
+            dt = abs(pred.timestamp - outcome.timestamp)
+            if dt <= POSITIVE_MATCH_WINDOW and dt < best_dt:
+                best, best_dt = pred, dt
+        if best is not None:
+            self._reserve_prediction(best)
+
+    @staticmethod
+    def _dedupe_newest(items, cap: int) -> list:
+        """Return the newest ``cap`` items, dropping duplicate object
+        references (a single prediction can pair with several failures)."""
+        seen = set()
+        kept = []
+        for item in reversed(items):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            kept.append(item)
+        kept.reverse()
+        return kept[-cap:] if cap > 0 else []
+
+    def _prune_predictions(self) -> None:
+        """Enforce ``MAX_HISTORY_RECORDS`` while protecting the stratified
+        positive reservoir: keep the newest predictions but re-insert the
+        reserved failure-pairing predictions (deduped) so a healthy stretch
+        cannot erase every positive sample. Total stays <= MAX_HISTORY_RECORDS.
+        """
+        protected = self._dedupe_newest(self._positive_predictions, MAX_POSITIVE_RESERVOIR)
+        protected_ids = {id(p) for p in protected}
+        newest = self._predictions[-MAX_HISTORY_RECORDS:]
+        regular = [p for p in newest if id(p) not in protected_ids]
+        if len(protected) >= MAX_HISTORY_RECORDS:
+            protected = protected[-MAX_HISTORY_RECORDS:]
+            regular = []
+        else:
+            regular = regular[-(MAX_HISTORY_RECORDS - len(protected)):]
+        self._predictions = protected + regular
+
+    def _prune_outcomes(self) -> None:
+        """Enforce ``MAX_HISTORY_RECORDS`` while protecting the stratified
+        positive reservoir: keep the newest outcomes but re-insert the reserved
+        actual-failure outcomes (deduped) so a healthy stretch cannot erase
+        every positive sample. Total stays <= MAX_HISTORY_RECORDS.
+        """
+        protected = self._dedupe_newest(self._positive_outcomes, MAX_POSITIVE_RESERVOIR)
+        protected_ids = {id(o) for o in protected}
+        newest = self._outcomes[-MAX_HISTORY_RECORDS:]
+        regular = [o for o in newest if id(o) not in protected_ids]
+        if len(protected) >= MAX_HISTORY_RECORDS:
+            protected = protected[-MAX_HISTORY_RECORDS:]
+            regular = []
+        else:
+            regular = regular[-(MAX_HISTORY_RECORDS - len(protected)):]
+        self._outcomes = protected + regular
 
     def _append_to_file(self, record_type: str, record) -> None:
         """Append a record to the JSONL history file, rotating to <history>.1
@@ -490,6 +612,11 @@ class Backtester:
         # Keep only the tail; the lists are consumed oldest-to-newest.
         predictions: deque = deque(maxlen=MAX_HISTORY_RECORDS)
         outcomes: deque = deque(maxlen=MAX_HISTORY_RECORDS)
+        # Stratified positive reservoir reconstructed from the persisted file
+        # so a restart does not lose the protected failure stratum either
+        # (the JSONL file is append-only and holds all records until rotation).
+        positive_outcomes: deque = deque(maxlen=MAX_POSITIVE_RESERVOIR)
+        positive_predictions: deque = deque(maxlen=MAX_POSITIVE_RESERVOIR)
         try:
             with open(self.history_file) as f:
                 for line in f:
@@ -502,7 +629,7 @@ class Backtester:
                         continue
                     rtype = data.pop("_type", None)
                     if rtype == "prediction":
-                        predictions.append(PredictionRecord(
+                        pred_record = PredictionRecord(
                             pod_key=data.get("pod_key", ""),
                             timestamp=data.get("timestamp", 0.0),
                             risk_score=data.get("risk_score", 0.0),
@@ -513,18 +640,49 @@ class Backtester:
                             cpu_pct=data.get("cpu_pct", 0.0),
                             memory_trend=data.get("memory_trend", 0.0),
                             cpu_trend=data.get("cpu_trend", 0.0),
-                        ))
+                        )
+                        predictions.append(pred_record)
+                        # Prediction recorded after its (persisted) failure can
+                        # still join the reservoir, matching live behaviour.
+                        if pred_record.pod_key in self._latest_failure_by_pod:
+                            failure_at = self._latest_failure_by_pod[pred_record.pod_key]
+                            if abs(pred_record.timestamp - failure_at) <= POSITIVE_MATCH_WINDOW:
+                                positive_predictions.append(pred_record)
                     elif rtype == "outcome":
-                        outcomes.append(OutcomeRecord(
+                        outcome_record = OutcomeRecord(
                             pod_key=data.get("pod_key", ""),
                             timestamp=data.get("timestamp", 0.0),
                             actual_failure=data.get("actual_failure", False),
                             actual_ttf_minutes=data.get("actual_ttf_minutes"),
                             restart_count=data.get("restart_count", 0),
                             state=data.get("state", "HEALTHY"),
-                        ))
+                        )
+                        outcomes.append(outcome_record)
+                        if outcome_record.actual_failure:
+                            positive_outcomes.append(outcome_record)
+                            self._latest_failure_by_pod[outcome_record.pod_key] = outcome_record.timestamp
+                            # Match against the last MAX_HISTORY_RECORDS
+                            # predictions (bounded; the file is consumed
+                            # chronologically so a prediction immediately
+                            # preceding its failure is still in the deque).
+                            best = None
+                            best_dt = POSITIVE_MATCH_WINDOW + 1.0
+                            for pred in predictions:
+                                if pred.pod_key != outcome_record.pod_key:
+                                    continue
+                                dt = abs(pred.timestamp - outcome_record.timestamp)
+                                if dt <= POSITIVE_MATCH_WINDOW and dt < best_dt:
+                                    best, best_dt = pred, dt
+                            if best is not None:
+                                positive_predictions.append(best)
         except OSError as e:
             logger.debug("Could not load backtest history: %s", e)
             return
+        self._positive_outcomes = list(positive_outcomes)
+        self._positive_predictions = list(positive_predictions)
         self._predictions = list(predictions)
         self._outcomes = list(outcomes)
+        # Re-insert the protected positives into the newest-N tail so the exact
+        # same view the live path exposes is what a reload sees.
+        self._prune_predictions()
+        self._prune_outcomes()

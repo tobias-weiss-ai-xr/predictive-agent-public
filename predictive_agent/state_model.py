@@ -198,6 +198,18 @@ class PodTracker:
         # Fed by deployment discovery when available; single-replica targets
         # skip the canary leg entirely.
         self.replicas = 1
+        # Deployment owning this pod, resolved per reconcile cycle from the
+        # pod's ownerReferences chain (pod -> ReplicaSet -> Deployment) against
+        # the already-fetched ReplicaSet JSON. Empty when the pod is not
+        # Deployment-managed (backward-compatible default).
+        self.deployment = ""
+        # Number of pods in the owning deployment that are currently failing
+        # (pod state CRITICAL/FAILED or restart_rate > 1.0). Populated per
+        # reconcile cycle after all pods in the deployment have been scored.
+        # Defaults to 1 (backward-compatible) so RolloutRestartAction — which
+        # requires >= MIN_FAILING_PODS = 2 — never fires spuriously without
+        # real deployment-aware data.
+        self.failing_pods_in_deployment = 1
         self.memory_anomaly_score = 0.0
         self.cpu_anomaly_score = 0.0
         self._created_at = None  # set on first update
@@ -462,6 +474,9 @@ class StateModel:
                 "memory_anomaly_score": pod.memory_anomaly_score,
                 "cpu_anomaly_score": pod.cpu_anomaly_score,
                 "node_name": pod.node_name,
+                "deployment": pod.deployment,
+                "replicas": pod.replicas,
+                "failing_pods_in_deployment": pod.failing_pods_in_deployment,
                 "seasonal": {
                     "mode": pod.seasonal_mode,
                     "mem_conf": pod.seasonal_mem_conf,
@@ -502,6 +517,9 @@ class StateModel:
                 tracker.memory_anomaly_score = pod_data.get("memory_anomaly_score", 0.0)
                 tracker.cpu_anomaly_score = pod_data.get("cpu_anomaly_score", 0.0)
                 tracker.node_name = pod_data.get("node_name", "")
+                tracker.deployment = pod_data.get("deployment", "")
+                tracker.replicas = pod_data.get("replicas", 1)
+                tracker.failing_pods_in_deployment = pod_data.get("failing_pods_in_deployment", 1)
                 created_at = pod_data.get("created_at")
                 if created_at:
                     try:

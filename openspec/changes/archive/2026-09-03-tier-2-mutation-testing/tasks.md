@@ -9,7 +9,7 @@
 - [x] 1.3 Verify `python -m mutmut run` executes (config keys modernized
   for mutmut 3.x: `source_paths`, `pytest_add_cli_args[_test_selection]`)
 
-### 2. Campaign (local Mac; edge-node saturated — load avg 99-165 from
+### 2. Campaign (local Mac; legion saturated — load avg 99-165 from
 ### external workloads, campaign moved off it)
 - [x] 2.1 Full campaign: **2521 mutants, 1211 killed (48.0%), 1310
   survived** (fresh run incl. harvest tests; first pass was 42.1%)
@@ -24,7 +24,7 @@
   condition keys, docker stats line parse) → **+150 mutants killed**
 - [x] 2.4 Re-run confirmed incremental kill (48.0% total)
 
-### 3. Campaign — bootstrap (edge-node)
+### 3. Campaign — bootstrap (legion)
 - [x] 3.1 bootstrap.py included in the same campaign (240 survivors
   there are dominated by logger-string + fallback-branch mutants)
 - [x] 3.2 Covered by harvest tests (k8s/docker action registration
@@ -32,7 +32,7 @@
 
 ### 4. Completion
 - [x] 4.1 CI integration DEFERRED by design: per-push mutmut on the
-  shared self-hosted runner (edge-node) would add ~15 min of heavy load per
+  shared self-hosted runner (legion) would add ~15 min of heavy load per
   push; campaign stays on-demand (see spec scenario 1)
 - [x] 4.2 Full suite green: 1409 passed; ruff + mypy + bandit clean
-- [x] 4.3 `openspec validate` passes; commit + push + sync edge-node (117 green on-node)
+- [x] 4.3 `openspec validate` passes; commit + push + sync legion (117 green on-node)

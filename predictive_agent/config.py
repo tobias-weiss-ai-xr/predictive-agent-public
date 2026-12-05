@@ -7,7 +7,7 @@ from typing import Optional
 # ─── Core ────────────────────────────────────────────────────────────────────
 OPERATOR_NAME = os.environ.get("OPERATOR_NAME", "predictive-agent")
 OPERATOR_NAMESPACE = os.environ.get("OPERATOR_NAMESPACE", "predictive-agent")
-OPERATOR_VERSION = os.environ.get("OPERATOR_VERSION", "4.1.0")
+OPERATOR_VERSION = os.environ.get("OPERATOR_VERSION", "4.4.0")
 WATCH_NAMESPACES = os.environ.get(
     "OPERATOR_WATCH_NAMESPACES", "openedusuite,default,llm"
 ).split(",")
@@ -62,6 +62,11 @@ STATE_MODEL_FILE = os.environ.get("STATE_MODEL_FILE", "/var/lib/predictive-agent
 PREDICTIONS_FILE = os.environ.get("PREDICTIONS_FILE", "/var/lib/predictive-agent/predictions.json")
 HISTORY_FILE = os.environ.get("HISTORY_FILE", "/var/lib/predictive-agent/analysis-history.json")
 HISTORY_MAX = int(os.environ.get("HISTORY_MAX", "100"))
+# Structured remediation/action audit history (survives operator restarts).
+ACTION_HISTORY_FILE = os.environ.get(
+    "ACTION_HISTORY_FILE", "/var/lib/predictive-agent/action-history.json"
+)
+ACTION_HISTORY_MAX = int(os.environ.get("ACTION_HISTORY_MAX", "1000"))
 
 # ─── HTTP ────────────────────────────────────────────────────────────────────
 HEALTH_PORT = int(
@@ -344,9 +349,9 @@ OPA_MAX_RETRIES = int(os.environ.get("OPA_MAX_RETRIES", "3"))
 # auth — 587 submission requires SMTP creds the operator does not have).
 # From must be a resolvable uni address: HRZ 25 rejects other domains with
 # 550 5.1.8 "Sender address rejected: Domain not found".
-ALERT_EMAIL_TO = os.environ.get("ALERT_EMAIL_TO", "alerts@example.com")
-ALERT_EMAIL_FROM = os.environ.get("ALERT_EMAIL_FROM", "alerts@example.com")
-SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.example.com")
+ALERT_EMAIL_TO = os.environ.get("ALERT_EMAIL_TO", "tobias.weiss@uni-marburg.de")
+ALERT_EMAIL_FROM = os.environ.get("ALERT_EMAIL_FROM", "tobias.weiss@uni-marburg.de")
+SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.uni-marburg.de")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "25"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
@@ -460,6 +465,33 @@ ALERT_FEED_RISK_BOOST = float(os.environ.get("ALERT_FEED_RISK_BOOST", "0.15"))
 CEPH_WATCH_ENABLED = os.environ.get("CEPH_WATCH_ENABLED", "false").lower() in (
     "true", "1", "yes"
 )
+
+# ─── LokiLogFeed — periodic LogQL error sweep ────────────────────────────
+# Optional log-level watch layer: one LogQL instant query per reconcile cycle
+# counts error lines per (namespace, pod) over LOKI_QUERY_WINDOW; pods at or
+# above LOKI_POD_ERROR_THRESHOLD errors per window get LOKI_RISK_BOOST added
+# to their risk score. This surfaces log-error bursts (Slave-SQL replays,
+# table-already-exists, ECONNREFUSED) that the resource-prediction model —
+# which only sees CPU/memory/restarts — cannot see.
+LOKI_ENABLED = os.environ.get("LOKI_ENABLED", "false").lower() in (
+    "true", "1", "yes"
+)
+LOKI_URL = os.environ.get("LOKI_URL", "")  # http://172.25.3.186:3100 (LoadBalancer)
+LOKI_QUERY_WINDOW = os.environ.get("LOKI_QUERY_WINDOW", "5m")
+# Compatibility alias (LOKI_ERROR_RATE_WINDOW) kept for deployments / gates
+# that referenced the older name; same value as LOKI_QUERY_WINDOW.
+LOKI_ERROR_RATE_WINDOW = LOKI_QUERY_WINDOW
+# Verified working LogQL regex for the sweep (tested 2026-12-03):
+#   sum by (namespace, pod) (count_over_time({job="kubernetes-pods"}
+#     |~ "<regex>" [<window>]))
+LOKI_ERROR_PATTERN = os.environ.get(
+    "LOKI_ERROR_PATTERN",
+    r"(?i)level=error|ERROR|WRONGPASS|ECONNREFUSED",
+)
+LOKI_POD_ERROR_THRESHOLD = int(os.environ.get("LOKI_POD_ERROR_THRESHOLD", "100"))
+LOKI_RISK_BOOST = float(os.environ.get("LOKI_RISK_BOOST", "0.2"))
+LOKI_TIMEOUT_S = float(os.environ.get("LOKI_TIMEOUT_S", "10"))
+LOKI_TOP_K = int(os.environ.get("LOKI_TOP_K", "20"))
 
 
 # ─── Startup safety guard (P6 arming) ────────────────────────────────────

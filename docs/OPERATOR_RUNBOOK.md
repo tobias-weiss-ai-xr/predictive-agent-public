@@ -26,6 +26,7 @@ pytest tests/test_reconcile_integration.py tests/test_decision_layer_integration
 | `/shadow` | GET | Shadow-mode validation: planner-vs-executed disagreements (#1). |
 | `/decision-metrics` | GET | Decision-layer metrics as JSON (#7). |
 | `/remediation-log` | GET | Remediation audit trail (per-row `lifecycle`, incl. held/reverted/canary/widened verdicts). |
+| `/actions` | GET | Persistent filterable action history (`limit`, `action`, `outcome`, `namespace`, `target`, `since`). |
 | `/remediation/state` | GET | In-flight verify/hold/canary state; per-entry status, hold remaining, failures (#12). |
 | `/alerts` | GET | AlertWatch: active Alertmanager alerts + watched namespaces (enabled=… shows off-state). |
 | `/ceph-health` | GET | AlertWatch: Ceph health via Prometheus `ceph_health_status` (WARN/ERR → transition event). |

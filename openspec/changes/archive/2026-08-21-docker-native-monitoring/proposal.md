@@ -1,6 +1,6 @@
 ## Why
 
-predictive-agent is deployed on Docker hosts (example.org, edge-node) but currently tracks **0 containers**: its `OPERATOR_WATCH_NAMESPACES` are Kubernetes namespace names, which do not exist on a plain Docker host, so the reconcile loop runs but monitors nothing. The agent is healthy yet inert in production. Docker-native monitoring makes the already-deployed agent actually fulfill its predictive purpose on the live fleet.
+predictive-agent is deployed on Docker hosts (contextual-intelligence.org, legion) but currently tracks **0 containers**: its `OPERATOR_WATCH_NAMESPACES` are Kubernetes namespace names, which do not exist on a plain Docker host, so the reconcile loop runs but monitors nothing. The agent is healthy yet inert in production. Docker-native monitoring makes the already-deployed agent actually fulfill its predictive purpose on the live fleet.
 
 ## What Changes
 
@@ -30,5 +30,5 @@ predictive-agent is deployed on Docker hosts (example.org, edge-node) but curren
 
 - Not changing the Kubernetes (`kubectl`) code path — it stays as-is.
 - Not adding new HTTP endpoints or LLM backends.
-- Not addressing cAdvisor / cgroup-v2 on edge-node (separate concern).
+- Not addressing cAdvisor / cgroup-v2 on legion (separate concern).
 - Not adding auto-remediation / self-healing — still predictive-only.

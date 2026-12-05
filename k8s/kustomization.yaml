@@ -18,5 +18,5 @@ commonLabels:
   app.kubernetes.io/managed-by: kustomize
 
 images:
-  - name: registry.example.com:5001/predictive-agent
-    newTag: v4.0.8-nix
+  - name: 172.25.24.36:5001/predictive-agent
+    newTag: v8.11-nix

@@ -3,10 +3,10 @@
 Sends alerts via SMTP email and HTTP webhook when remediation actions are taken
 or when risk thresholds are exceeded.
 
-Email: uses smtplib with STARTTLS to smtp.example.com:25 (HRZ relay, no
+Email: uses smtplib with STARTTLS to smtp.uni-marburg.de:25 (HRZ relay, no
   auth — port 587 submission would require SMTP credentials the operator
   does not have)
-  - Default recipient/From: alerts@example.com
+  - Default recipient/From: tobias.weiss@uni-marburg.de
     (From must be a resolvable uni address: the relay rejects other
     domains with 550 5.1.8 "Sender address rejected: Domain not found")
   - Configurable via ALERT_EMAIL_TO, ALERT_EMAIL_FROM, SMTP_HOST, SMTP_PORT,
@@ -109,6 +109,8 @@ def build_alertmanager_payload(
     receiver: str = "incident-bridge",
     external_url: str = "",
     extra_labels: Optional[dict] = None,
+    namespace: str = "",
+    deployment: str = "",
 ) -> dict:
     """Build an Alertmanager v4-compatible webhook payload for incident-bridge.
 
@@ -120,7 +122,10 @@ def build_alertmanager_payload(
     Alert labels are derived from real incident data only: the alert name
     (alert_type), the namespace/pod parsed from pod_name (the ``ns/name``
     convention used throughout the agent), an action tag when a remediation
-    action was taken, and a severity mapped from risk_score.
+    action was taken, and a severity mapped from risk_score. When a decorrelated
+    ``deployment`` (and an explicit ``namespace``) is available it is emitted
+    as its own label so the receiver can group the alert at deployment scope
+    instead of per ephemeral pod.
 
     Args:
         alert_type: Alert name (e.g. "high_risk", "remediation", "prediction").
@@ -134,21 +139,29 @@ def build_alertmanager_payload(
         receiver: Alertmanager receiver name (default "incident-bridge").
         external_url: Generator external URL (e.g. agent /status endpoint).
         extra_labels: Additional string labels to merge into the alert.
+        namespace: Explicit namespace for the alert. When empty it falls back
+            to the namespace parsed from ``pod_name`` (``ns/name``); an explicit
+            value wins over the parsed one.
+        deployment: Owning deployment of the pod (deployment-aware dedupe /
+            grouping). Empty when unknown.
 
     Returns:
         A plain dict serializable with json.dumps.
     """
-    namespace, _, name = pod_name.partition("/")
+    parsed_ns, _, name = pod_name.partition("/")
     if not name:
-        name = namespace
-        namespace = ""
+        name = parsed_ns
+        parsed_ns = ""
+    effective_ns = namespace or parsed_ns
 
     labels = {
         "alertname": alert_type,
         "severity": severity or _severity_for_risk(risk_score),
     }
-    if namespace:
-        labels["namespace"] = namespace
+    if effective_ns:
+        labels["namespace"] = effective_ns
+    if deployment:
+        labels["deployment"] = deployment
     labels["pod"] = name
     if action_taken:
         labels["action"] = action_taken
@@ -168,7 +181,18 @@ def build_alertmanager_payload(
     # Alertmanager uses the zero time for firing alerts (no end time yet).
     end = "0001-01-01T00:00:00Z" if status == "firing" else start
 
-    group_key = f'{{}}:{{alertname="{alert_type}", pod="{name}"}}'
+    # Group key is deployment-scoped when the deployment is known, so two
+    # ephemeral pod names of the same deployment resolve (and re-resolve) the
+    # same incident. Without a deployment it stays pod-scoped (legacy) so the
+    # pod label doubles as the group identity.
+    group_entries = [f'alertname="{alert_type}"']
+    if deployment:
+        if effective_ns:
+            group_entries.append(f'namespace="{effective_ns}"')
+        group_entries.append(f'deployment="{deployment}"')
+    else:
+        group_entries.append(f'pod="{name}"')
+    group_key = "{{}}:{{{}}}".format(", ".join(group_entries))
 
     return {
         "version": "4",
@@ -339,6 +363,8 @@ class NotificationManager:
         action_taken: str,
         details: str = "",
         status: str = "firing",
+        namespace: str = "",
+        deployment: str = "",
     ) -> tuple[bool, bool]:
         """Send notification on the configured channel(s).
 
@@ -346,6 +372,14 @@ class NotificationManager:
         Alertmanager v4 webhook schema so the matrix-alertbridge relay can
         render it; email is skipped entirely. "both" keeps the legacy
         behaviour (email + plain JSON webhook).
+
+        Deployment-aware dedupe: when ``deployment`` is available, the
+        dedupe fingerprint is scoped to (alert_type, namespace, deployment,
+        status, action_taken, details), so two ephemeral pods of the same
+        deployment (e.g. ``intercom-service-...-abc`` and ``...-def``) collapse
+        into a single deployment alert. Without a deployment the legacy
+        per-pod fingerprint (alert_type, pod_name, status, action_taken,
+        details) is used.
 
         Args:
             alert_type: Type of alert (e.g., "high_risk", "remediation", "prediction")
@@ -357,6 +391,10 @@ class NotificationManager:
                 "resolved". Resolved closes the same incident (same
                 alert_type + pod) instead of opening a new one, so operators
                 see a task complete rather than double-alert.
+            namespace: Explicit namespace of the pod/deployment; defaults to
+                whatever is parsed from ``pod_name`` when empty.
+            deployment: Owning deployment, when known. Enables deployment-scoped
+                dedupe (see docstring) and a deployment label on the payload.
 
         Returns:
             (email_sent, webhook_sent) tuple of booleans
@@ -372,7 +410,17 @@ class NotificationManager:
         # applies when a channel would actually deliver; channel="none" is a
         # pure history recorder and never filtered.
         drop_reason: Optional[str] = None
-        fingerprint = (alert_type, pod_name, status, action_taken, details)
+        # Deployment-aware dedupe: two ephemeral pods of the same deployment
+        # share one fingerprint (delivered once at deployment scope). Without
+        # a deployment we fall back to the legacy per-pod fingerprint so a
+        # bare pod key still dedupes exactly like before.
+        if deployment:
+            effective_ns = namespace
+            if not effective_ns and "/" in pod_name:
+                effective_ns, _, _ = pod_name.partition("/")
+            fingerprint = (alert_type, effective_ns, deployment, status, action_taken, details)
+        else:
+            fingerprint = (alert_type, pod_name, "", status, action_taken, details)
         if config.NOTIFY_DEDUPE_ENABLED and channel != "none":
             now = _time.time()
             self._dedupe_stamps = {
@@ -394,6 +442,8 @@ class NotificationManager:
                     "timestamp": timestamp,
                     "alert_type": alert_type,
                     "pod_name": pod_name,
+                    "namespace": namespace,
+                    "deployment": deployment,
                     "risk_score": risk_score,
                     "action_taken": action_taken,
                     "status": status,
@@ -447,6 +497,8 @@ class NotificationManager:
                     action_taken=action_taken,
                     details=details,
                     status=status,
+                    namespace=namespace,
+                    deployment=deployment,
                 )
             webhook_sent = self.webhook.send(payload)
 
@@ -456,6 +508,8 @@ class NotificationManager:
                 "timestamp": timestamp,
                 "alert_type": alert_type,
                 "pod_name": pod_name,
+                "namespace": namespace,
+                "deployment": deployment,
                 "risk_score": risk_score,
                 "action_taken": action_taken,
                 "status": status,
@@ -500,6 +554,8 @@ class NotificationManager:
         action_taken: str = "",
         details: str = "",
         status: str = "firing",
+        namespace: str = "",
+        deployment: str = "",
         **kwargs,
     ) -> bool:
         """Emit an incident to incident-bridge in Alertmanager webhook format.
@@ -518,6 +574,8 @@ class NotificationManager:
             action_taken=action_taken,
             details=details,
             status=status,
+            namespace=namespace,
+            deployment=deployment,
             **kwargs,
         )
         webhook_sent = self.webhook.send(payload)
@@ -527,6 +585,8 @@ class NotificationManager:
                 "timestamp": timestamp,
                 "alert_type": alert_type,
                 "pod_name": pod_name,
+                "namespace": namespace,
+                "deployment": deployment,
                 "risk_score": risk_score,
                 "action_taken": action_taken,
                 "status": status,
@@ -553,15 +613,15 @@ def create_notifier_from_config() -> NotificationManager:
     Reads os.environ at call time (not import time) for testability.
     """
     # Parse comma-separated email recipients
-    alert_to = os.environ.get("ALERT_EMAIL_TO", "alerts@example.com")
+    alert_to = os.environ.get("ALERT_EMAIL_TO", "tobias.weiss@uni-marburg.de")
     to_addrs = [addr.strip() for addr in alert_to.split(",") if addr.strip()]
 
     email = EmailNotifier(
-        host=os.environ.get("SMTP_HOST", "smtp.example.com"),
+        host=os.environ.get("SMTP_HOST", "smtp.uni-marburg.de"),
         port=int(os.environ.get("SMTP_PORT", "25")),
         user=os.environ.get("SMTP_USER", ""),
         password=os.environ.get("SMTP_PASSWORD", ""),
-        from_addr=os.environ.get("ALERT_EMAIL_FROM", "alerts@example.com"),
+        from_addr=os.environ.get("ALERT_EMAIL_FROM", "tobias.weiss@uni-marburg.de"),
         to_addrs=to_addrs,
         use_tls=os.environ.get("SMTP_USE_TLS", "true").lower() in ("true", "1", "yes"),
     )

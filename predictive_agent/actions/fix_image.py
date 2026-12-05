@@ -9,6 +9,15 @@ Design constraints (bounded autonomy):
   * The agent NEVER invents an image. It only applies operator-declared
     mappings from ``FIX_IMAGE_TARGETS`` (namespace + deployment + container ->
     target image).
+  * R3-P1T5: a declared mapping is NOT enough. The target must additionally
+    be listed in ``FIX_IMAGE_TARGET_ALLOWLIST`` (comma-separated
+    ``namespace/deployment`` — or a bare ``deployment`` name, which matches in
+    any namespace). The allowlist is empty by default, so nothing is
+    executable until an operator opts in; whitespace around entries and around
+    the ``/`` separator is ignored. ``should_execute`` and ``execute`` both
+    enforce it (deny by default), and the action stays in the destructive tier,
+    i.e. review-gated. Intercom-service is deliberately NOT allowlisted here —
+    enabling it is an operator decision, never the agent's.
   * By default it additionally requires the pod's recent logs to carry a
     migration/image-drift signature (alembic / "can't locate revision" /
     django migrations / prisma / knex / digest mismatch …) before it acts.
@@ -46,6 +55,53 @@ from predictive_agent.remediator import (
 logger = logging.getLogger(__name__)
 
 RISK_THRESHOLD = 0.7
+
+# R3-P1T5: env var holding the comma-separated execution allowlist. Empty by
+# default -> fix_image never executes until an operator opts in.
+TARGET_ALLOWLIST_ENV = "FIX_IMAGE_TARGET_ALLOWLIST"
+
+
+def parse_target_allowlist(raw) -> tuple[str, ...]:
+    """Parse ``FIX_IMAGE_TARGET_ALLOWLIST`` into normalized entries.
+
+    ``raw`` is either the raw comma-separated string from the environment or an
+    already-split iterable (constructor injection). Entries are
+    ``namespace/deployment`` or a bare ``deployment`` (which matches that
+    deployment in any namespace). Whitespace around entries and around the
+    ``/`` separator is ignored, empty and malformed entries are dropped,
+    duplicates collapse. Returns a tuple so the result is immutable/hashable.
+    """
+    if raw is None:
+        return ()
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    entries: list[str] = []
+    for item in items:
+        entry = str(item).strip()
+        if not entry:
+            continue
+        namespace, sep, deployment = entry.partition("/")
+        if sep:
+            namespace = namespace.strip()
+            deployment = deployment.strip()
+            if not namespace or not deployment:
+                continue  # malformed ("llm/", "/web") -> deny, never match-all
+            entry = f"{namespace}/{deployment}"
+        if entry not in entries:
+            entries.append(entry)
+    return tuple(entries)
+
+
+def is_allowlisted(allowlist, namespace: str, deployment: str) -> bool:
+    """True when ``(namespace, deployment)`` is covered by the allowlist.
+
+    A ``namespace/deployment`` entry matches that exact pair; a bare
+    ``deployment`` entry matches the deployment in any namespace (operators
+    often run one namespace per cluster region). An empty allowlist matches
+    nothing (deny by default).
+    """
+    if not allowlist or not deployment:
+        return False
+    return deployment in allowlist or f"{namespace}/{deployment}" in allowlist
 
 
 def find_target(targets, namespace: str, deployment: str):
@@ -157,9 +213,15 @@ class FixImageAction(RemediationAction):
         gitops_push=None,
         gitops_ci_gate=None,
         kubectl_timeout=None,
+        target_allowlist=None,
     ):
         self.targets = config.FIX_IMAGE_TARGETS if targets is None else targets
         self.enabled = config.FIX_IMAGE_ENABLED if enabled is None else bool(enabled)
+        # R3-P1T5: second, independent operator declaration. A target must be
+        # both mapped in FIX_IMAGE_TARGETS *and* allowlisted here to run.
+        self.target_allowlist = self._resolve_target_allowlist(
+            target_allowlist, targets
+        )
         self.require_log_signature = (
             config.FIX_IMAGE_REQUIRE_LOG_SIGNATURE if require_log_signature is None
             else bool(require_log_signature)
@@ -201,6 +263,40 @@ class FixImageAction(RemediationAction):
             else float(kubectl_timeout)
         )
         self._last_prev: dict = {}
+
+    @staticmethod
+    def _resolve_target_allowlist(target_allowlist, targets) -> tuple[str, ...]:
+        """Resolve the effective execution allowlist (deny by default).
+
+        Precedence:
+          1. an explicit ``target_allowlist`` constructor argument (``""`` /
+             ``[]`` means "allow nothing");
+          2. the ``FIX_IMAGE_TARGET_ALLOWLIST`` environment variable — set but
+             empty means "allow nothing" (and empty is the default, so a stock
+             deployment executes nothing until an operator opts in);
+          3. programmatic-wiring back-compat: when the mapping itself is
+             injected via ``targets=...`` (embedders/tests) and no allowlist is
+             configured anywhere, the injected mapping doubles as the
+             operator's allowlist — an explicitly injected per-deployment
+             mapping *is* an operator declaration. The config path used by
+             ``bootstrap`` never injects ``targets``, so production stays deny
+             by default.
+        """
+        if target_allowlist is not None:
+            return parse_target_allowlist(target_allowlist)
+        if os.environ.get(TARGET_ALLOWLIST_ENV) is not None:
+            return parse_target_allowlist(os.environ[TARGET_ALLOWLIST_ENV])
+        if targets is not None:
+            return tuple(
+                f"{t.get('namespace')}/{t.get('deployment')}"
+                for t in (targets or ())
+                if t.get("namespace") and t.get("deployment")
+            )
+        return ()
+
+    def _allowlisted(self, namespace: str, deployment: str) -> bool:
+        """True when ``(namespace, deployment)`` may be executed (R3-P1T5)."""
+        return is_allowlisted(self.target_allowlist, namespace, deployment)
 
     # ── helpers ─────────────────────────────────────────────────────────────
     def _log_matches(self, namespace: str, pod_name: str, container=None) -> bool:
@@ -258,6 +354,10 @@ class FixImageAction(RemediationAction):
         target = find_target(self.targets, ns, deployment)
         if not target:
             return False
+        # R3-P1T5: a declared mapping is not enough — the target must also be
+        # explicitly allowlisted (deny by default when the allowlist is empty).
+        if not self._allowlisted(ns, deployment):
+            return False
         if self.require_log_signature:
             return self._log_matches(ns, pod, target.get("container"))
         return True
@@ -290,7 +390,18 @@ class FixImageAction(RemediationAction):
             return RemediationResult(
                 action=self.name, target=pod, success=False,
                 dry_run=context.dry_run,
-                message=f"fix_image: no allowlisted target for {ns}/{deployment}",
+                message=f"fix_image: no FIX_IMAGE_TARGETS mapping for {ns}/{deployment}",
+            )
+        # R3-P1T5: re-check the execution allowlist here too — the POMDP
+        # planner path calls execute() without should_execute().
+        if not self._allowlisted(ns, deployment):
+            return RemediationResult(
+                action=self.name, target=pod, success=False,
+                dry_run=context.dry_run,
+                message=(
+                    f"fix_image: {ns}/{deployment} is not in "
+                    f"{TARGET_ALLOWLIST_ENV} (target skipped)"
+                ),
             )
         if self.require_log_signature and not self._log_matches(
             ns, pod, fix.get("container")

@@ -12,6 +12,12 @@ This module provides the core abstractions for autonomous self-healing:
   (namespace/target/action/window); re-runs within REMEDIATION_DEDUP_WINDOW are
   deduplicated (logged '[op] dedup: action already executed') so a crash
   mid-remediation + reconcile loop cannot double-execute an action.
+- P1 bounded pod_restart: actions declare a per-(namespace, deployment) budget
+  (``RemediationAction.per_deployment_budget``); the manager charges one unit
+  per successful execution and returns a HELD result instead of another delete
+  once the budget is spent. The budget is re-armed only by a *verified*
+  recovery or an operator approval, and the success alert is deferred to the
+  verification pass (``RemediationResult.notify_after_verify``).
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
 from predictive_agent import config
+from predictive_agent.audit import RemediationAuditStore
 from predictive_agent.pomdp import FAILURE_COST, ActionAwareTransitionModel, MarkovChain, Planner
 
 if TYPE_CHECKING:
@@ -136,6 +143,14 @@ class RemediationResult:
     # P3 idempotent remediation: idempotency key (namespace/target/action/
     # timestamp-window) this execution belongs to, set by the RemediationManager.
     idempotency_key: str = ""
+    # P1 verify-before-alert: True when the operator alert for this execution
+    # must wait for the post-action verification pass. The manager sets it for
+    # every verification-tracked execution (e.g. pod_restart), where a delete
+    # says nothing about the outcome: the alert is emitted by verification
+    # (``remediation_verified``) or by the hold/escalation path
+    # (``remediation_held`` / ``remediation_exhausted``) instead. Consumers
+    # that notify on ``success`` should skip when this flag is set.
+    notify_after_verify: bool = False
 
     def get_outcome(self) -> str:
         """Determine outcome based on success and message."""
@@ -146,6 +161,28 @@ class RemediationResult:
         if self.success:
             return RemediationOutcome.ACTED.value
         return RemediationOutcome.FAILED.value
+
+    @classmethod
+    def from_audit_entry(cls, entry: dict) -> RemediationResult:
+        """Rebuild a result from a serialized audit-log entry (state restore).
+
+        Used when externally restored history (bootstrap PVC restore, reconcile
+        write-back) is adopted into the canonical audit store, so the object
+        view (``audit_trail``) and the serialized view stay in lockstep.
+        """
+        return cls(
+            action=str(entry.get("action") or ""),
+            target=str(entry.get("target") or ""),
+            success=bool(entry.get("success", False)),
+            dry_run=bool(entry.get("dry_run", False)),
+            message=str(entry.get("message") or ""),
+            timestamp=str(entry.get("timestamp") or ""),
+            command=str(entry.get("command") or ""),
+            # ``lifecycle`` mirrors outcome with the extended verdicts; prefer
+            # it so verify/held/canary decisions keep their exact verdict.
+            outcome=str(entry.get("lifecycle") or entry.get("outcome") or ""),
+            idempotency_key=str(entry.get("idempotency_key") or ""),
+        )
 
 
 class SafetyPolicy:
@@ -270,6 +307,19 @@ class RemediationAction(ABC):
     # improvement.
     resolution_signals: tuple = ("state", "memory_pct", "cpu_pct", "restart_count", "log_errors", "node_pressure")
 
+    def per_deployment_budget(self) -> int:
+        """Max executions per ``(namespace, deployment)`` (P1 bounded restarts).
+
+        ``0`` (default) means "no budget" — the action is not bounded per
+        deployment. Actions that are idempotent + safe-tier and act on a
+        controller that recreates its target (``pod_restart``) override this so
+        a crash-looping deployment cannot be deleted indefinitely: the manager
+        charges one unit per successful execution and returns a HELD result
+        once the budget is spent, re-arming it only on a *verified* recovery or
+        an operator approval.
+        """
+        return 0
+
     def revert(self, target: str, prev_state: Optional[dict], context: ActionContext) -> Optional[RemediationResult]:
         """Undo this action, restoring the state captured at execution time.
 
@@ -338,8 +388,16 @@ class RemediationManager:
         self.threshold_recalibrations = 0
         self.safety_policy = safety_policy or SafetyPolicy()
         self.actions: list[RemediationAction] = []
-        self.audit_trail: list[RemediationResult] = []
+        # P4: single canonical, bounded audit/history store. The two historical
+        # containers below are now live aliases into it — ``audit_trail`` (the
+        # object view, read by get_stats) and ``context.remediation_log`` (the
+        # serialized view, read by /actions + /remediation-log) — written
+        # together by one ``self.audit_store.append`` call so the metric view
+        # and the served history can no longer diverge.
+        self.audit_store = RemediationAuditStore(max_entries=config.ACTION_HISTORY_MAX)
+        self.audit_trail: list[RemediationResult] = self.audit_store.results
         self.context = ActionContext(dry_run=dry_run)
+        self.context.remediation_log = self.audit_store.entries
         # P3 idempotent remediation: dedup window (seconds) and recent-execution
         # history keyed by idempotency key (namespace/target/action/window). A
         # re-run within the window is skipped; expired entries are pruned lazily.
@@ -414,6 +472,17 @@ class RemediationManager:
         # Outcome alerts queued by verification/hold/revert/canary events; the
         # reconcile loop drains them to the notifier (per-pod cooldowns).
         self.outcome_alerts: list = []
+        # ── P1 bounded pod_restart ──────────────────────────────────────────
+        # Per-deployment execution budgets: (namespace, deployment, action) ->
+        # successful executions. Charged on every successful execution of an
+        # action that declares ``per_deployment_budget()``; once the limit is
+        # reached the dispatch step returns HELD instead of another delete.
+        # Re-armed only by a verified recovery (``verify_remediations``) or by
+        # an operator approval (``approve_review``) — never by time alone, so a
+        # crash-looping deployment cannot churn through replacement pods.
+        self._deployment_budgets: dict = {}
+        # Cumulative budget holds (binary observability / stats surface).
+        self.budget_holds = 0
         # P6 arming guard: never boot silently with destructive actions armed
         # and the review gate disabled (dry-run off). Purely advisory — it
         # logs, it never changes behaviour.
@@ -625,6 +694,8 @@ class RemediationManager:
             return
         namespace = getattr(pod_state, "namespace", "") or ""
         target = getattr(pod_state, "name", str(pod_state)) or ""
+        deployment = getattr(pod_state, "deployment", "")
+        deployment = deployment if isinstance(deployment, str) else ""
         for action in list(self.actions):
             base = self.idempotency_key(namespace, target, action.name)
             canary_key, widen_key = self._canary_leg_keys(namespace, target, action)
@@ -645,18 +716,38 @@ class RemediationManager:
                         "status": "verified", "improved": improved,
                         "criteria": criteria, "at": _utc_now(),
                     }
+                    # P1 bounded pod_restart: only a *verified* recovery re-arms
+                    # the per-deployment budget — the durable signal that the
+                    # intervention worked, so a fresh incident may act again.
+                    self._release_deployment_budget(
+                        action, namespace, deployment, target,
+                    )
+                    # P1 verify-before-alert: this is the one place a successful
+                    # remediation becomes an operator alert.
                     self.outcome_alerts.append({
                         "kind": "remediation_verified", "action": action.name,
                         "target": key, "risk_score": None,
+                        "deployment": deployment,
                         "details": f"verified: {improved} signals improved after "
                                     f"{config.VERIFY_SETTLING_S:.0f}s settling"
                                     f" (criteria={criteria})",
                     })
                 else:
-                    self._handle_verify_failure(action, namespace, target, key, rec, criteria)
+                    self._handle_verify_failure(
+                        action, namespace, target, key, rec, criteria,
+                        deployment=deployment,
+                    )
 
-    def _handle_verify_failure(self, action, namespace: str, target: str, key: str, rec: dict, criteria: dict) -> None:
-        """Mark a verification failure: hold + optional revert + escalate."""
+    def _handle_verify_failure(
+        self, action, namespace: str, target: str, key: str, rec: dict,
+        criteria: dict, deployment: str = "",
+    ) -> None:
+        """Mark a verification failure: hold + optional revert + escalate.
+
+        P1 bounded pod_restart: a failed verification keeps the per-deployment
+        budget spent, so the deployment is held/escalated here rather than
+        re-deleted on the next cycle.
+        """
         fail_n = self._verify_failures.get(key, 0) + 1
         self._verify_failures[key] = fail_n
         rec["verify"] = "held"
@@ -688,10 +779,12 @@ class RemediationManager:
         if fail_n >= config.VERIFY_ESCALATE_AFTER:
             kind = "remediation_exhausted"
             if not getattr(action, "reversible", False):
-                self._queue_retry_approval(action, namespace, target, key)
+                self._queue_retry_approval(
+                    action, namespace, target, key, deployment=deployment,
+                )
         self.outcome_alerts.append({
             "kind": kind, "action": action.name, "target": key,
-            "risk_score": None,
+            "risk_score": None, "deployment": deployment,
             "details": (f"verification failed: {sum(1 for v in criteria.values() if v is True)}"
                          f"/{config.VERIFY_MIN_SIGNALS} signals improved (criteria={criteria})"
                          + ("; reverted" if reverted else "")),
@@ -718,8 +811,7 @@ class RemediationManager:
             if not revert_res.outcome:
                 revert_res.outcome = RemediationOutcome.REVERTED.value
             record_remediation_metric(action.name, RemediationOutcome.REVERTED)
-            self.audit_trail.append(revert_res)
-            self._add_to_remediation_log(revert_res, namespace)
+            self._record_audit(revert_res, namespace)
             logger.warning(
                 "Remediation decision: action=%s target=%s outcome=reverted "
                 "reason=verification failed after %.0fs settling",
@@ -733,11 +825,14 @@ class RemediationManager:
             )
             return None
 
-    def _queue_retry_approval(self, action, namespace: str, target: str, key: str) -> None:
+    def _queue_retry_approval(
+        self, action, namespace: str, target: str, key: str, deployment: str = "",
+    ) -> None:
         """Queue an operator-approval item for an irreversible action retry.
 
         The signature is the same one POST /review approves; approving it also
-        clears the hold so the manager may attempt again.
+        clears the hold (and re-arms the per-deployment budget) so the manager
+        may attempt again.
         """
         self._review_seq += 1
         rid = f"rev-{self._review_seq}"
@@ -745,6 +840,7 @@ class RemediationManager:
         self.review_queue[rid] = {
             "id": rid, "signature": sig, "action": action.name,
             "target": target, "namespace": namespace,
+            "deployment": deployment,
             "tier": getattr(action, "risk_tier", "moderate"),
             "risk_score": None, "status": "pending",
             "reason": "verification_failed",
@@ -763,8 +859,126 @@ class RemediationManager:
             outcome=RemediationOutcome.APPROVAL_REQUIRED.value,
         )
         record_remediation_metric(action.name, RemediationOutcome.APPROVAL_REQUIRED)
-        self.audit_trail.append(result)
-        self._add_to_remediation_log(result, namespace)
+        self._record_audit(result, namespace)
+
+    # ── P1: bounded per-deployment action budget (pod_restart) ────────────
+
+    @staticmethod
+    def _deployment_budget_limit(action) -> int:
+        """Budget an action declares for one (namespace, deployment); 0 = none.
+
+        Defensive against test doubles: a missing, non-callable or non-numeric
+        ``per_deployment_budget`` disables the budget instead of raising.
+        """
+        try:
+            declared = getattr(action, "per_deployment_budget", None)
+            return max(0, int(declared() if callable(declared) else 0))
+        except (TypeError, ValueError):  # noqa: PERF203 - defensive
+            return 0
+
+    def _deployment_budget_key(
+        self, action, namespace: str, deployment, target: str = "",
+    ) -> Optional[tuple]:
+        """Return the ``(namespace, deployment, action)`` budget key.
+
+        ``None`` when the action declares no budget. ``deployment`` is the
+        R3-P1T1 deployment field of the pod state; when it is blank/unknown
+        (bare pod, Docker runtime, test double) the pod target is used instead,
+        so an unlabelled workload is still bounded per pod rather than unbounded.
+        """
+        if self._deployment_budget_limit(action) <= 0:
+            return None
+        dep = deployment if isinstance(deployment, str) else ""
+        dep = dep.strip() or (target or "").strip() or "-"
+        return (namespace or "-", dep, action.name)
+
+    def _deployment_budget_hold(
+        self, action, pod_state, target: str, namespace: str,
+    ) -> Optional[RemediationResult]:
+        """Return a HELD result when the action's per-deployment budget is spent.
+
+        P1 bounded pod_restart: a spent budget means "this deployment already
+        got its restarts" — the manager holds instead of deleting another
+        replacement pod. No alert is queued here (the verification pass owns
+        alerting: verified → alert, failed → hold/escalate); the decision is
+        logged, audited and counted so it is never silent.
+        """
+        key = self._deployment_budget_key(
+            action, namespace, getattr(pod_state, "deployment", ""), target,
+        )
+        if key is None:
+            return None
+        limit = self._deployment_budget_limit(action)
+        used = int(self._deployment_budgets.get(key, 0))
+        if used < limit:
+            return None
+        self.budget_holds += 1
+        logger.warning(
+            "Remediation decision: action=%s target=%s outcome=held "
+            "reason=per-deployment budget exhausted (%d/%d used for %s/%s) — "
+            "no further delete until verification or operator approval",
+            action.name, target, used, limit, key[0], key[1],
+        )
+        return RemediationResult(
+            action=action.name,
+            target=target,
+            success=False,
+            dry_run=self.dry_run,
+            message=(
+                f"held: {action.name} budget exhausted for deployment "
+                f"{key[0]}/{key[1]} ({used}/{limit} used); awaiting a verified "
+                f"recovery or operator approval — no further delete"
+            ),
+            outcome=RemediationOutcome.HELD.value,
+        )
+
+    def _consume_deployment_budget(
+        self, action, pod_state, target: str, namespace: str,
+    ) -> None:
+        """Charge one unit of the per-deployment budget for an executed action."""
+        key = self._deployment_budget_key(
+            action, namespace, getattr(pod_state, "deployment", ""), target,
+        )
+        if key is None:
+            return
+        used = int(self._deployment_budgets.get(key, 0)) + 1
+        self._deployment_budgets[key] = used
+        logger.info(
+            "[budget] %s used %d/%d for %s/%s",
+            action.name, used, self._deployment_budget_limit(action), key[0], key[1],
+        )
+
+    def _release_deployment_budget(
+        self, action, namespace: str, deployment, target: str = "",
+    ) -> bool:
+        """Re-arm the per-deployment budget (verified recovery / approval).
+
+        Returns True when a spent budget was actually re-armed.
+        """
+        key = self._deployment_budget_key(action, namespace, deployment, target)
+        if key is None or not self._deployment_budgets.get(key):
+            return False
+        self._deployment_budgets.pop(key, None)
+        logger.info(
+            "[budget] %s budget re-armed for %s/%s (verified recovery or "
+            "operator approval)", action.name, key[0], key[1],
+        )
+        return True
+
+    def deployment_budget_usage(self) -> dict:
+        """Consumed per-deployment budget, keyed ``namespace/deployment/action``."""
+        return {
+            f"{ns}/{dep}/{name}": used
+            for (ns, dep, name), used in sorted(self._deployment_budgets.items())
+        }
+
+    def reset_deployment_budgets(self) -> None:
+        """Clear all per-deployment budget usage (operator / test re-arm)."""
+        self._deployment_budgets.clear()
+
+    def _action_by_name(self, action_name: str) -> Optional[RemediationAction]:
+        """Return the registered action with ``action_name``, if any."""
+        return next((a for a in self.actions if a.name == action_name), None)
 
     def _hold_skip(self, action, target: str, namespace: str):
         """Return a held SKIP result if this action is on a verification hold.
@@ -852,8 +1066,7 @@ class RemediationManager:
                         outcome=outcome,
                     )
                     record_remediation_metric(action.name, RemediationOutcome.SKIPPED)
-                    self.audit_trail.append(result)
-                    self._add_to_remediation_log(result, namespace)
+                    self._record_audit(result, namespace)
                     results.append(result)
                     continue
 
@@ -877,8 +1090,7 @@ class RemediationManager:
                         outcome=outcome,
                     )
                     record_remediation_metric(action.name, RemediationOutcome.SKIPPED)
-                    self.audit_trail.append(result)
-                    self._add_to_remediation_log(result, namespace)
+                    self._record_audit(result, namespace)
                     results.append(result)
                     continue
 
@@ -887,8 +1099,7 @@ class RemediationManager:
                 dedup = self._dedup_skip_result(namespace, target, action)
                 if dedup is not None:
                     record_remediation_metric(action.name, RemediationOutcome.SKIPPED)
-                    self.audit_trail.append(dedup)
-                    self._add_to_remediation_log(dedup, namespace)
+                    self._record_audit(dedup, namespace)
                     results.append(dedup)
                     continue
 
@@ -896,8 +1107,10 @@ class RemediationManager:
                 # never execute without human approval; the fleet-impact
                 # (blast-radius) gate is applied for every action too.
                 blast_radius = int(getattr(prediction, "blast_radius", 0) or 0)
+                deployment = getattr(pod_state, "deployment", "") or ""
                 gated = self._gate_reviews(
-                    action, target, namespace, risk_score, blast_radius=blast_radius
+                    action, target, namespace, risk_score, blast_radius=blast_radius,
+                    deployment=deployment,
                 )
                 if gated is not None:
                     results.append(gated)
@@ -930,8 +1143,7 @@ class RemediationManager:
                     else:
                         result.outcome = RemediationOutcome.FAILED.value
 
-                self.audit_trail.append(result)
-                self._add_to_remediation_log(result, namespace)
+                self._record_audit(result, namespace)
 
                 # Record metric for binary observability
                 record_remediation_metric(
@@ -975,8 +1187,7 @@ class RemediationManager:
                     outcome=outcome,
                 )
                 record_remediation_metric(action.name, RemediationOutcome.FAILED)
-                self.audit_trail.append(result)
-                self._add_to_remediation_log(result, namespace)
+                self._record_audit(result, namespace)
                 # Failed attempts must reach the served audit trail too —
                 # "never silent" applies to exceptions, not just decisions.
                 self.context.audit_log.append(
@@ -1330,6 +1541,7 @@ class RemediationManager:
         risk_score: float,
         *,
         blast_radius: int = 0,
+        deployment: str = "",
     ):
         """Return a deferred RemediationResult if the action needs review.
 
@@ -1342,6 +1554,7 @@ class RemediationManager:
           blast radius exceeds REMEDIATION_BLAST_RADIUS_MAX is deferred for
           human review too — even when its tier is below the configured review
           tier and even when REMEDIATION_REVIEW_TIER=none.
+
 
         A deferral is logged at WARN, recorded in the remediation audit log
         (binary observability) and queued for GET /review — never silent. A
@@ -1418,6 +1631,7 @@ class RemediationManager:
             "action": action.name,
             "target": target,
             "namespace": namespace,
+            "deployment": deployment,
             "tier": tier,
             "risk_score": round(float(risk_score), 4),
             "status": "pending",
@@ -1459,12 +1673,12 @@ class RemediationManager:
             outcome=RemediationOutcome.REVIEW_REQUIRED.value,
         )
         record_remediation_metric(action.name, RemediationOutcome.REVIEW_REQUIRED)
-        self.audit_trail.append(result)
-        self._add_to_remediation_log(result, namespace)
+        self._record_audit(result, namespace)
         # Round-trip the deferral to the operator channel: the alert carries
         # the review id + signature so approval is a single POST /review away.
         self._notify_review_required(
             rid, sig, tier, action, target, namespace, risk_score,
+            deployment=deployment,
             blast_radius=blast_radius if blast_limited else None,
             max_blast_radius=(
                 _cfg.REMEDIATION_BLAST_RADIUS_MAX if blast_limited else None
@@ -1482,6 +1696,7 @@ class RemediationManager:
         namespace: str,
         risk_score: float,
         *,
+        deployment: str = "",
         blast_radius: Optional[int] = None,
         max_blast_radius: Optional[int] = None,
     ) -> None:
@@ -1516,6 +1731,8 @@ class RemediationManager:
                 risk_score=risk_score,
                 action_taken=action.name,
                 details=details,
+                namespace=namespace,
+                deployment=deployment,
             )
         except Exception as e:  # noqa: BLE001 - never break the review gate
             logger.warning(
@@ -1540,11 +1757,21 @@ class RemediationManager:
             return None
         self._approved[sig] = _now()
         approved = 0
+        budget_rearmed = False
         for item in self.review_queue.values():
             if item.get("signature") == sig and item.get("status") == "pending":
                 item["status"] = "approved"
                 item["approved_at"] = _utc_now()
                 approved += 1
+                # P1 bounded pod_restart: an explicit operator approval re-arms
+                # the per-deployment budget for that action, so the approved
+                # retry is not held by its own exhausted budget.
+                action = self._action_by_name(item.get("action", ""))
+                if action is not None:
+                    budget_rearmed = self._release_deployment_budget(
+                        action, item.get("namespace", ""),
+                        item.get("deployment", ""), item.get("target", ""),
+                    ) or budget_rearmed
         # Closed loop: approving a signature also clears verification holds for
         # that signature (an operator approval un-blocks a held retry).
         for k, rec in list(self._dedup_history.items()):
@@ -1553,8 +1780,9 @@ class RemediationManager:
                 self.verify_state[k] = {"status": "approved_retry", "at": _utc_now()}
         logger.warning(
             "[review] signature %s approved (%s queued item(s) released; "
-            "valid for %ss)",
+            "valid for %ss%s)",
             sig, approved, self.review_ttl_s,
+            "; per-deployment budget re-armed" if budget_rearmed else "",
         )
         # Close the alert in the operator channel: the firing review_required
         # incident is resolved so the room does not show a stale task.
@@ -1577,6 +1805,7 @@ class RemediationManager:
         )
         namespace = item.get("namespace", "") or "-"
         target = item.get("target", "") or "-"
+        deployment = item.get("deployment", "") or ""
         details = json.dumps(
             {
                 "review_id": item.get("id", ""),
@@ -1593,6 +1822,8 @@ class RemediationManager:
                 action_taken=item.get("action", ""),
                 details=details,
                 status="resolved",
+                namespace=namespace,
+                deployment=deployment,
             )
         except Exception as e:  # noqa: BLE001 - never break the approval path
             logger.warning(
@@ -1699,6 +1930,14 @@ class RemediationManager:
         The returned result carries a pre-set outcome (canary/widen/held) or is
         plain (caller derives acted/failed from ``success``).
         """
+        # P1 bounded pod_restart: a spent per-deployment budget holds the action
+        # before anything else — it is the harder bound ("this deployment got
+        # its restarts already"), and it must also block a retry whose
+        # verification hold has expired.
+        budget_held = self._deployment_budget_hold(action, pod_state, target, namespace)
+        if budget_held is not None:
+            return budget_held
+
         # Verification hold: a previously-failed verification blocks
         # re-execution until VERIFY_HOLD_S elapses or the operator approves.
         held = self._hold_skip(action, target, namespace)
@@ -1837,6 +2076,13 @@ class RemediationManager:
             self._record_execution(
                 namespace, target, action, result, snapshot=snapshot, leg_key=leg_key,
             )
+            # P1 bounded pod_restart: charge the per-deployment budget (one unit
+            # per successful execution / leg). A spent budget holds the next
+            # attempt instead of deleting another replacement pod.
+            self._consume_deployment_budget(action, pod_state, target, namespace)
+            # P1 verify-before-alert: never alert on the delete itself — the
+            # operator alert is produced by the verification pass.
+            result.notify_after_verify = bool(config.VERIFY_ENABLED)
             if canary_mode == "canary":
                 result.outcome = RemediationOutcome.CANARY.value
                 self.outcome_alerts.append({
@@ -1893,7 +2139,7 @@ class RemediationManager:
                 outcome=RemediationOutcome.SKIPPED.value,
             )
             record_remediation_metric(action_name, RemediationOutcome.SKIPPED)
-            self.audit_trail.append(result)
+            self._record_audit(result, namespace)
             self.context.audit_log.append(
                 {
                     "action": result.action,
@@ -1921,7 +2167,7 @@ class RemediationManager:
                 outcome=RemediationOutcome.SKIPPED.value,
             )
             record_remediation_metric(action_name, RemediationOutcome.SKIPPED)
-            self.audit_trail.append(result)
+            self._record_audit(result, namespace)
             self.context.audit_log.append(
                 {
                     "action": result.action,
@@ -1940,7 +2186,7 @@ class RemediationManager:
         # skipped rather than double-executed (crash-mid-remediation safety).
         dedup = self._dedup_skip_result(namespace, target, action)
         if dedup is not None:
-            self.audit_trail.append(dedup)
+            self._record_audit(dedup, namespace)
             self.context.audit_log.append(
                 {
                     "action": dedup.action,
@@ -1958,8 +2204,10 @@ class RemediationManager:
         # (tier + fleet-impact blast radius) and per-action checkpoint as the
         # reactive path.
         blast_radius = int(getattr(prediction, "blast_radius", 0) or 0)
+        deployment = getattr(pod_state, "deployment", "") or ""
         gated = self._gate_reviews(
-            action, target, namespace, risk_score, blast_radius=blast_radius
+            action, target, namespace, risk_score, blast_radius=blast_radius,
+            deployment=deployment,
         )
         if gated is not None:
             self.context.audit_log.append(
@@ -1999,7 +2247,7 @@ class RemediationManager:
             result.action,
             RemediationOutcome(result.outcome if result.outcome else "acted"),
         )
-        self.audit_trail.append(result)
+        self._record_audit(result, namespace)
         self.context.audit_log.append(
             {
                 "action": result.action,
@@ -2018,19 +2266,73 @@ class RemediationManager:
         """Return recent audit trail entries."""
         return self.context.audit_log[-limit:]
 
-    def get_remediation_log(self, limit: int = 20) -> list[dict]:
+    def get_remediation_log(self, limit: Optional[int] = 20) -> list[dict]:
         """Return the structured remediation audit log for /remediation-log endpoint.
-        
-        Returns all remediation decisions with acted, skipped, or failed outcomes.
+
+        Served from the canonical audit store (P4) — the same records the
+        metrics view (``audit_trail``) is built from. With a positive ``limit``
+        only the newest ``limit`` entries are returned; with ``limit=None`` the
+        full bounded history is returned so callers can filter first and
+        paginate afterwards (P1 action-history semantics).
         """
-        return self.context.remediation_log[-limit:]
+        self._sync_views()
+        return self.audit_store.recent_entries(limit)
+
+    def _adopt_external_history(self) -> None:
+        """Re-anchor the canonical store if ``context.remediation_log`` rebound.
+
+        Two writers outside this manager rebind the serialized view: bootstrap
+        restores the persisted action history after an operator restart, and
+        the reconcile persist phase writes back the trimmed snapshot it just
+        saved. Both lists are adopted into the store (already-known entries
+        are skipped) and the context attribute is re-aliased to the store's
+        live list, so restored history is served by /actions and
+        /remediation-log and never counted twice.
+        """
+        external = self.context.remediation_log
+        if external is self.audit_store.entries:
+            return
+        self.audit_store.adopt_entries(external, RemediationResult.from_audit_entry)
+        self.context.remediation_log = self.audit_store.entries
+
+    def _sync_object_view(self) -> None:
+        """Re-anchor the canonical store if ``audit_trail`` was rebound.
+
+        Legacy consumers sometimes replace the object view wholesale
+        (``manager.audit_trail = [results...]``); the store re-derives both
+        views from that list so the metric view and the served history keep
+        describing the same records, and the attribute is re-aliased to the
+        store's live list so future decisions extend the same history.
+        """
+        if self.audit_trail is self.audit_store.results:
+            return
+        self.audit_store.replace(self.audit_trail)
+        self.audit_trail = self.audit_store.results
+
+    def _sync_views(self) -> None:
+        """Re-anchor both store views after any external rebind."""
+        self._adopt_external_history()
+        self._sync_object_view()
+
+    def _record_audit(self, result: RemediationResult, namespace: str = "") -> dict:
+        """Record one remediation decision via the canonical store (P4).
+
+        Single write path for every decision: the store updates the object
+        view (``audit_trail``, read by get_stats) and the serialized view
+        (``remediation_log``, read by /actions + /remediation-log) together,
+        replacing the previous pair of independent appends that could — and
+        did — drift apart.
+        """
+        self._sync_views()
+        return self.audit_store.append(result, namespace)
 
     def get_remediation_state(self, limit: int = 50) -> dict:
         """Return in-flight verification/hold/canary state (GET /remediation/state).
 
         Surfaces the closed-loop lifecycle to operators: which executions are
         pending verification, which are held (and for how long), which canary
-        legs await widening, and the cumulative outcome-alert queue.
+        legs await widening, the cumulative outcome-alert queue, and the
+        consumed per-deployment action budget (P1 bounded pod_restart).
         """
         entries = []
         for key, st in list(self.verify_state.items())[-limit:]:
@@ -2059,46 +2361,25 @@ class RemediationManager:
             "entries": entries,
             "canary": dict(self._canary_state),
             "pending_outcome_alerts": len(self.outcome_alerts),
+            # P1 bounded pod_restart: consumed per-deployment budget
+            # (namespace/deployment/action -> successful executions).
+            "deployment_budgets": self.deployment_budget_usage(),
+            "budget_holds": self.budget_holds,
         }
-
-    def _add_to_remediation_log(self, result: RemediationResult, namespace: str = "") -> None:
-        """Add a remediation result to the structured audit log."""
-        outcome = result.get_outcome()
-        entry = {
-            "action": result.action,
-            "target": result.target,
-            "namespace": namespace,
-            "outcome": outcome,
-            # Closed loop: lifecycle mirrors outcome with the extended verdicts
-            # (verified/held/reverted/canary/widened/approval_required) so
-            # consumers can track act → verify → widen/revert explicitly.
-            "lifecycle": result.outcome or outcome,
-            "idempotency_key": getattr(result, "idempotency_key", "") or "",
-            "success": result.success,
-            "dry_run": result.dry_run,
-            "message": result.message,
-            "timestamp": result.timestamp,
-            "command": result.command,
-        }
-        self.context.remediation_log.append(entry)
 
     def get_stats(self) -> dict:
         """Return remediation statistics."""
-        total = len(self.audit_trail)
-        successful = sum(1 for r in self.audit_trail if r.success)
-        dry_run = sum(1 for r in self.audit_trail if r.dry_run)
-        acted = sum(1 for r in self.audit_trail if r.get_outcome() == RemediationOutcome.ACTED.value)
-        skipped = sum(1 for r in self.audit_trail if r.get_outcome() == RemediationOutcome.SKIPPED.value)
-        failed = sum(1 for r in self.audit_trail if r.get_outcome() == RemediationOutcome.FAILED.value)
-        held = sum(1 for r in self.audit_trail if r.get_outcome() == RemediationOutcome.HELD.value)
-        canary = sum(1 for r in self.audit_trail if r.get_outcome() == RemediationOutcome.CANARY.value)
-        widened = sum(1 for r in self.audit_trail if r.get_outcome() == RemediationOutcome.WIDENED.value)
-        reverted = sum(1 for r in self.audit_trail if r.get_outcome() == RemediationOutcome.REVERTED.value)
+        self._sync_views()
+        counted = self.audit_store.stats()
+        outcomes = counted["outcomes"]
+        # Honest accounting: failed_actions counts only decisions whose execution
+        # actually failed — skipped/held/canary decisions are *not* failures.
+        failures = outcomes.get(RemediationOutcome.FAILED.value, 0)
         return {
-            "total_actions": total,
-            "successful_actions": successful,
-            "failed_actions": total - successful,
-            "dry_run_actions": dry_run,
+            "total_actions": counted["total"],
+            "successful_actions": counted["successful"],
+            "failed_actions": failures,
+            "dry_run_actions": counted["dry_run"],
             "registered_actions": [a.name for a in self.actions],
             "risk_threshold": self.risk_threshold,
             "effective_risk_threshold": self.effective_risk_threshold,
@@ -2106,14 +2387,17 @@ class RemediationManager:
             "dry_run": self.dry_run,
             "dedup_window": self.dedup_window,
             "deduped_actions": self.deduped_count,
+            # P1 bounded pod_restart: per-deployment budget holds + usage.
+            "budget_holds": self.budget_holds,
+            "deployment_budgets": self.deployment_budget_usage(),
             "outcomes": {
-                "acted": acted,
-                "skipped": skipped,
-                "failed": failed,
-                "held": held,
-                "canary": canary,
-                "widened": widened,
-                "reverted": reverted,
+                "acted": outcomes.get(RemediationOutcome.ACTED.value, 0),
+                "skipped": outcomes.get(RemediationOutcome.SKIPPED.value, 0),
+                "failed": failures,
+                "held": outcomes.get(RemediationOutcome.HELD.value, 0),
+                "canary": outcomes.get(RemediationOutcome.CANARY.value, 0),
+                "widened": outcomes.get(RemediationOutcome.WIDENED.value, 0),
+                "reverted": outcomes.get(RemediationOutcome.REVERTED.value, 0),
             },
             "verifications": {
                 "tracked": len(self.verify_state),

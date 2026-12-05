@@ -28,6 +28,7 @@ from predictive_agent.persistence import StateStore
 from predictive_agent.predictor import PredictionResult, Predictor
 from predictive_agent.risk import calculate_risk
 from predictive_agent.state_model import StateModel
+from tests.server_port_helpers import ServerPorts, reserve_port_pair
 
 
 def _ceiling(env_name: str, default: float) -> float:
@@ -327,6 +328,11 @@ class TestCollectorPerformance:
 
 # ─── HTTP server performance ────────────────────────────────────────────────
 
+# Ephemeral (metrics, health) ports published by the ``perf_server`` fixture, so
+# concurrent test runs never fight over a fixed port (tests/server_port_helpers.py).
+PORTS = ServerPorts()
+
+
 class TestServerPerformance:
     """Performance tests for HTTP server."""
 
@@ -343,9 +349,12 @@ class TestServerPerformance:
             pred.add_prediction(f"ns/pod-{i}", PredictionResult(
                 f"ns/pod-{i}", 0.1 + i * 0.01, None, 0.9, "HEALTHY", 0.0, 0.0, 50.0, 10.0
             ))
-        server = start_server(18098, 18099, state_model=sm, predictor=pred)
-        yield server
-        server.shutdown()
+        PORTS.metrics, PORTS.health = reserve_port_pair()
+        server = start_server(PORTS.metrics, PORTS.health, state_model=sm, predictor=pred)
+        try:
+            yield server
+        finally:
+            server.shutdown()
 
     def test_200_healthz_under_10s(self, perf_server):
         """200 concurrent /healthz requests should complete in under 10 seconds."""
@@ -353,7 +362,7 @@ class TestServerPerformance:
 
         def make_request():
             try:
-                with urllib.request.urlopen("http://localhost:18099/healthz", timeout=5) as resp:
+                with urllib.request.urlopen(f"http://localhost:{PORTS.health}/healthz", timeout=5) as resp:
                     resp.read()
             except Exception as e:
                 errors.append(e)
@@ -375,7 +384,7 @@ class TestServerPerformance:
 
         def make_request():
             try:
-                with urllib.request.urlopen("http://localhost:18098/metrics", timeout=10) as resp:
+                with urllib.request.urlopen(f"http://localhost:{PORTS.metrics}/metrics", timeout=10) as resp:
                     resp.read()
             except Exception as e:
                 errors.append(e)

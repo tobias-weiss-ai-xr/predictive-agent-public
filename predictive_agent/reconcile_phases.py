@@ -20,9 +20,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from predictive_agent import config, log_surfaces
+from predictive_agent import config, kg_integration, log_surfaces
 from predictive_agent.collector import container_restarted_recently, docker_status_signals
-from predictive_agent.pod_collection import kubectl_binary_missing
+from predictive_agent.pod_collection import (
+    get_pod_deployment,
+    kubectl_binary_missing,
+)
 from predictive_agent.self_health import DegradedCycleTracker, SelfHealthAlerter
 from predictive_agent.self_rollback import SelfRollbackGuard, rollback_enabled
 
@@ -135,6 +138,9 @@ class ReconcileContext:
     # Optional AlertWatch feed (Alertmanager/Prometheus correlation). None when
     # disabled — the per-pod loop and ceph drain guard on it.
     alert_feed: Any = None
+    # Optional LokiLogFeed (LogQL error sweep). None when disabled — the
+    # per-pod loop and decision_context surface guard on it.
+    loki_feed: Any = None
     # CPU limit extractor (summed container limits). Optional with a single-core
     # fallback so pre-existing ReconcileContext constructors keep working; the
     # real main()-wired callable normalizes cpu_pct against the pod's capacity.
@@ -170,6 +176,10 @@ class PodLoopResult:
     at_risk_count: int = 0
     cycle_plans: Dict[str, Any] = field(default_factory=dict)
     actions_executed: int = 0
+    # R3-P3T1: per-source tally of the pods' blast-radius numbers
+    # ({"kg": 12, "topology:replicas": 3, "none": 40}) — makes a dead KG or a
+    # graph that holds no data visible instead of silently zero.
+    blast_radius_sources: Dict[str, int] = field(default_factory=dict)
 
 
 # ── Phase 1: runtime detection and metric collection ───────────────────────
@@ -428,6 +438,78 @@ def prepare_state_model(
 # ── Phase 3: per-pod evaluation loop ────────────────────────────────────────
 
 
+def _node_pod_counts(pod_items: List[dict]) -> Dict[str, int]:
+    """node name -> number of collected pods scheduled on it.
+
+    Feeds the shared-node leg of the blast-radius topology fallback. Counted
+    once per cycle from the pods already collected — no extra API call.
+    """
+    counts: Dict[str, int] = {}
+    for pod in pod_items:
+        node = (pod.get("spec", {}) or {}).get("nodeName", "")
+        if node:
+            counts[node] = counts.get(node, 0) + 1
+    return counts
+
+
+def _resolve_blast_radius(
+    ctx: "ReconcileContext",
+    pod_key: str,
+    *,
+    replicas: int = 0,
+    node_name: str = "",
+    node_pod_counts: Optional[Dict[str, int]] = None,
+    workload: str = "",
+) -> Tuple[int, str]:
+    """Per-pod blast radius: KG first, observed cluster topology second.
+
+    Returns ``(radius, source)`` where ``source`` is one of the
+    ``kg_integration.SOURCE_*`` tags (``"kg"`` when the graph answered,
+    ``"topology:replicas"`` / ``"topology:shared_node"`` /
+    ``"topology:service_dependencies"`` for the fallback, ``"none"`` for a
+    genuine zero). Tagging the source is the point: a 0 from a dead KG and a 0
+    from a pod with no dependents are different facts and were previously
+    indistinguishable — which is how the live graph's data never reached the
+    risk score.
+
+    Never raises: the KG query, the topology estimate and the env parse are all
+    best-effort, and a failure degrades to ``(0, "none")`` — the reconcile loop
+    must keep running whatever the graph does.
+    """
+    try:
+        shared = 0
+        if node_name and node_pod_counts:
+            # minus one: the pod itself is not its own dependent.
+            shared = max(0, int(node_pod_counts.get(node_name, 0)) - 1)
+        resolved = kg_integration.resolve_blast_radius(
+            pod_key,
+            ctx.kg_client,
+            replicas=replicas,
+            shared_node_pods=shared,
+            known_dependencies=kg_integration.get_known_service_dependencies(),
+            workload=workload,
+        )
+        return int(resolved.radius), str(resolved.source)
+    except Exception:  # noqa: BLE001 - impact signal must never break the loop
+        logger.debug("Blast-radius resolution failed for %s", pod_key, exc_info=True)
+        return 0, kg_integration.SOURCE_NONE
+
+
+def _loki_log_error_count(ctx, ns: str, name: str) -> float:
+    """Pod's log-error count from the Loki sweep for the decision_context.
+
+    Returns 0.0 when the feed is disabled or the pod is absent from the
+    sweep result; never raises so the audit trail cannot break reconcile.
+    """
+    loki_feed = getattr(ctx, "loki_feed", None)
+    if loki_feed is None:
+        return 0.0
+    try:
+        return float(loki_feed._pod_errors.get((ns, name), 0.0))
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def _emit_decision_surfaces(
     pod_key: str,
     result: Any,
@@ -438,6 +520,9 @@ def _emit_decision_surfaces(
     tracker: Any,
     restart_rate: float,
     log_error_rate: float,
+    loki_log_errors: float = 0.0,
+    blast_radius: int = 0,
+    blast_radius_source: str = "",
 ) -> None:
     """Emit the P5 audit events for one remediation decision (best-effort).
 
@@ -447,6 +532,12 @@ def _emit_decision_surfaces(
     :func:`predictive_agent.log_surfaces.record`, so they land on the package
     logger *and* in the ring buffer backing ``GET /trace/<pod_key>``. Every
     failure is swallowed here — the audit trail must never break reconcile.
+    ``loki_log_errors`` is the pod's log-error count from the Loki sweep (0
+    when the feed is disabled or the pod is absent from the result).
+    ``blast_radius`` / ``blast_radius_source`` record the fleet-impact number
+    the decision consumed *and where it came from* (``kg`` vs a
+    ``topology:*`` fallback vs ``none``), so an operator reading /trace can tell
+    an authoritative graph answer from an estimate.
     """
     try:
         log_surfaces.record(
@@ -467,6 +558,9 @@ def _emit_decision_surfaces(
             kalman_memory_trend=float(getattr(tracker, "memory_trend", 0.0)),
             restart_rate=float(restart_rate),
             log_error_rate=float(log_error_rate),
+            log_errors=float(loki_log_errors),
+            blast_radius=int(blast_radius),
+            blast_radius_source=str(blast_radius_source),
         )
     except Exception:  # noqa: BLE001
         pass
@@ -499,6 +593,18 @@ def evaluate_pods(
     # Pod keys processed this cycle — used at the end to prune stale cached
     # predictions and notify-throttle stamps (bounded-memory hygiene).
     active_pod_keys: set = set()
+    # Blast-radius topology fallback inputs (R3-P3T1), derived once per cycle
+    # from data already collected — no extra kubectl/API call. Node co-tenancy
+    # is a Kubernetes concept only: in docker mode every container reports the
+    # same pseudo-node ("docker-host"), so counting it would invent a
+    # relationship between unrelated containers.
+    node_pod_counts: Dict[str, int] = (
+        {} if runtime == "docker" else _node_pod_counts(pod_items)
+    )
+    # How many pods got their impact number from which source (observability:
+    # a graph that holds no data shows up as zero "kg" entries here, and a
+    # genuinely unimpacting fleet as "none").
+    blast_radius_sources: Dict[str, int] = {}
 
     for pod in pod_items:
         # Ghost pods (Terminating / dead-RS leftovers) are excluded from the
@@ -721,6 +827,15 @@ def evaluate_pods(
             )
         pods_tracked += 1
 
+        # Deployment-aware pod state (P1): resolve the owning Deployment and its
+        # replica count from the pod's ownerReferences + the RS JSON already
+        # fetched this cycle for ghost detection. Fed back into the tracker so
+        # RolloutRestartAction and the canary widening leg can see deployment
+        # context without a second kubectl call. Docker pods / unknown owners
+        # keep the backward-compatible defaults ("", 1).
+        if runtime != "docker":
+            tracker.deployment, tracker.replicas = get_pod_deployment(pod, ghost_rs_json)
+
         # Learn from last cycle's remediation: pair the (state, action) pairs
         # recorded then with this cycle's now-observed pod state, before this
         # cycle's remediation is itself recorded as new pending feedback.
@@ -751,13 +866,29 @@ def evaluate_pods(
             restart_rate = restart_count / max(pod_age_s / 3600, 1.0)  # restarts per hour
             log_error_rate = log_errors / 60.0  # Approximate per-minute rate
 
-            # Query knowledge graph for blast radius (0 if KG unavailable)
-            blast_radius = 0
-            if ctx.kg_client is not None:
-                try:
-                    blast_radius = ctx.kg_client.get_blast_radius(pod_key)
-                except Exception:  # noqa: BLE001
-                    blast_radius = 0
+            # Blast radius (R3-P3T1): knowledge graph first, then a fallback
+            # derived from observed cluster topology — the deployment's replica
+            # scale (tracker.replicas, resolved from the RS JSON), pods
+            # co-scheduled on the same node, and operator-declared service
+            # dependencies. A nonzero KG answer always wins, so graph data is
+            # never masked; the fallback keeps the impact signal from silently
+            # degrading to 0 while the KG is down or holds no node for the pod.
+            # Non-fatal by contract: any failure yields (0, "none").
+            blast_radius, blast_radius_source = _resolve_blast_radius(
+                ctx,
+                pod_key,
+                replicas=int(getattr(tracker, "replicas", 1) or 1),
+                node_name=node_name,
+                node_pod_counts=node_pod_counts,
+                workload=str(getattr(tracker, "deployment", "") or ""),
+            )
+            # Tag the source on the tracker (and the audit surface below) so
+            # the number is never an unexplained 0.
+            tracker.blast_radius = blast_radius
+            tracker.blast_radius_source = blast_radius_source
+            blast_radius_sources[blast_radius_source] = (
+                blast_radius_sources.get(blast_radius_source, 0) + 1
+            )
 
             result = ctx.predictor.predict(
                 pod_key=pod_key,
@@ -811,6 +942,19 @@ def evaluate_pods(
                     boost = alert_feed.pod_boost(ns, name)
                     if boost > 0:
                         result.risk_score = min(1.0, result.risk_score + boost)
+                except Exception:  # noqa: BLE001 - feed must never break the loop
+                    pass
+
+            # LokiLogFeed: a pod logging errors at/above the sweep threshold
+            # nudges the risk score up so log-level signals (which the
+            # resource model cannot see) agree with per-pod risk. Optional,
+            # never raises.
+            loki_feed = getattr(ctx, "loki_feed", None)
+            if loki_feed is not None:
+                try:
+                    lboost = loki_feed.pod_boost(ns, name)
+                    if lboost > 0:
+                        result.risk_score = min(1.0, result.risk_score + lboost)
                 except Exception:  # noqa: BLE001 - feed must never break the loop
                     pass
 
@@ -1122,6 +1266,9 @@ def evaluate_pods(
                             config.REMEDIATION_RISK_THRESHOLD),
                     _audit_action, _audit_rationale, markov_state, tracker,
                     restart_rate, log_error_rate,
+                    loki_log_errors=_loki_log_error_count(ctx, ns, name),
+                    blast_radius=blast_radius,
+                    blast_radius_source=blast_radius_source,
                 )
 
             # Auto-resolve (P0 lifecycle): a pod that previously fired a risk
@@ -1173,7 +1320,19 @@ def evaluate_pods(
                             config.REMEDIATION_RISK_THRESHOLD),
                     "none", "risk below threshold — no action",
                     markov_state, tracker, restart_rate, log_error_rate,
+                    loki_log_errors=_loki_log_error_count(ctx, ns, name),
+                    blast_radius=blast_radius,
+                    blast_radius_source=blast_radius_source,
                 )
+    # ─── Deployment-aware failing-pod counts (P1) ──────────────────────────
+    # Count, per deployment, the pods currently failing (state CRITICAL/FAILED
+    # or restart_rate > 1.0) and write the tally onto every tracker of that
+    # deployment. This runs AFTER the per-pod loop so a pod's own update
+    # (update_pod -> state/restart_rate) is reflected before it is counted;
+    # rollout_restart then requires failing_pods_in_deployment >= 2 to fire.
+    if runtime != "docker":
+        _set_deployment_failing_counts(ctx.state_model)
+
     # ─── Aggregated escalation notify (flood control) ───────────────────────
     # One remediation_exhausted summary per 600s window listing every pod that
     # escalated this cycle. An operator restart resets the (in-memory) futile
@@ -1217,7 +1376,29 @@ def evaluate_pods(
     out.at_risk_count = at_risk_count
     out.cycle_plans = cycle_plans
     out.actions_executed = actions_executed_this_cycle
+    out.blast_radius_sources = blast_radius_sources
+    if blast_radius_sources:
+        logger.debug("Blast-radius sources this cycle: %s", blast_radius_sources)
     return out
+
+
+def _set_deployment_failing_counts(state_model) -> None:
+    """Write ``failing_pods_in_deployment`` on every tracked Deployment pod.
+
+    A deployment's failing count is the number of its currently-tracked pods
+    whose state is CRITICAL/FAILED or whose restart_rate exceeds 1.0. Trackers
+    not owned by a Deployment (``deployment == ""``) keep their default count
+    (1) so RolloutRestartAction stays inert without real deployment context.
+    """
+    counts: Dict[str, int] = {}
+    for tracker in state_model.pods.values():
+        if not tracker.deployment:
+            continue
+        if tracker.state in ("CRITICAL", "FAILED") or tracker.restart_rate > 1.0:
+            counts[tracker.deployment] = counts.get(tracker.deployment, 0) + 1
+    for tracker in state_model.pods.values():
+        if tracker.deployment:
+            tracker.failing_pods_in_deployment = counts.get(tracker.deployment, 0)
 
 
 def _prune_autonomy_notify(
@@ -1545,6 +1726,25 @@ def persist_state(ctx: ReconcileContext, state_saves: int) -> int:
                 for p in ctx.predictor._predictions.values()
             ]
             ctx.state_store.save_predictions(predictions_data)
+        # Persist a bounded structured action audit history so /actions and
+        # /remediation-log survive operator restarts. The in-memory log is
+        # trimmed on load to ACTION_HISTORY_MAX.
+        if ctx.remediation_manager is not None:
+            try:
+                action_history = ctx.remediation_manager.get_remediation_log(
+                    limit=config.ACTION_HISTORY_MAX
+                )
+                ctx.state_store.save_action_history(action_history)
+                # Keep the in-memory log bounded too, not only the file.
+                ctx.remediation_manager.context.remediation_log = action_history
+            except Exception as e:  # noqa: BLE001
+                logger.error("Failed to persist action history: %s", e)
+                _get_self_health(ctx)[0].report(
+                    "persistence",
+                    "action history not persisted",
+                    f"save_action_history failed: {e} "
+                    f"(file={config.ACTION_HISTORY_FILE})",
+                )
     except Exception as e:  # noqa: BLE001
         logger.error("Failed to persist state: %s", e)
         _get_self_health(ctx)[0].report(

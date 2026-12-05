@@ -10,7 +10,7 @@ context: |
     - Python 3, **stdlib-only** `predictive_agent` package (no third-party runtime deps)
     - nix (dockerTools.buildLayeredImage) for image builds
     - Docker Compose for deployment; alternative: Kubernetes (RBAC + Deployment)
-    - Registry: Zot at registry.example.org (push/pull with user `registry`)
+    - Registry: Zot at registry.chemie-lernen.org (push/pull with user `registry`)
     - Ansible (`ansible-private`) deploys via roles `monitoring_agents` (compose)
       and `monitoring` (stack); `dev_agent_enabled` is OFF (container retired)
 

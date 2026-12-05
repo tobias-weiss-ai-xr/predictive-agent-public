@@ -33,9 +33,12 @@ from predictive_agent.remediator import (
     RemediationResult,
 )
 from predictive_agent.server import _context, start_server
+from tests.server_port_helpers import ServerPorts, reserve_port_pair
 
-METRICS_PORT = 18150
-HEALTH_PORT = 18151
+# Ephemeral (metrics, health) ports reserved by ``server_session`` below, so the
+# session server never collides with a concurrent run on a hard-coded port
+# (tests/server_port_helpers.py).
+PORTS = ServerPorts()
 
 ACTION_NAMES = [
     "pod_restart",
@@ -100,10 +103,13 @@ def _build_manager() -> RemediationManager:
 @pytest.fixture(scope="session")
 def server_session():
     """Start the real metrics/API server once for the whole module."""
-    srv = start_server(METRICS_PORT, HEALTH_PORT)
-    yield srv
-    srv.shutdown()
-    srv.server_close()
+    PORTS.metrics, PORTS.health = reserve_port_pair()
+    srv = start_server(PORTS.metrics, PORTS.health)
+    try:
+        yield srv
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 @pytest.fixture
@@ -120,7 +126,7 @@ def spun_up(server_session):
 
 
 def _get(path):
-    with urllib.request.urlopen(f"http://localhost:{METRICS_PORT}{path}") as resp:
+    with urllib.request.urlopen(f"http://localhost:{PORTS.metrics}{path}") as resp:
         return resp.status, json.loads(resp.read().decode())
 
 

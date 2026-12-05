@@ -5,7 +5,11 @@ Queries the Graphiti MCP knowledge graph to determine the blast radius of a pod
 the risk scorer to escalate risk for pods with high dependency impact.
 
 Uses the Graphiti MCP REST API (search_nodes endpoint) with Mcp-Session-Id header.
-If Graphiti MCP is unavailable, all queries return 0 (graceful degradation).
+If Graphiti MCP is unavailable, the client itself returns 0 (graceful
+degradation). Callers that must never report a silently-zero impact should use
+:func:`resolve_blast_radius` instead: it keeps the KG authoritative and falls
+back to observed cluster topology (deployment replicas, node co-tenants,
+explicitly known service dependencies), tagging which source produced the value.
 """
 
 import base64
@@ -16,7 +20,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from typing import Optional
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +43,11 @@ class GraphitiMCPClient:
     Falls back gracefully when Graphiti MCP is not running.
     """
 
-    def __init__(self, url: str = GRAPHITI_MCP_URL, timeout: int = GRAPHITI_TIMEOUT):
+    def __init__(self, url: str = GRAPHITI_MCP_URL, timeout: int = GRAPHITI_TIMEOUT,
+                 group_ids: Optional[list[str]] = None):
         self.url = url.rstrip("/")
         self.timeout = timeout
+        self.group_ids = group_ids  # optional KB group scope for search_nodes
         self._session_id = str(uuid.uuid4())  # placeholder until server issues one
         self._initialized = False
         self._cache: dict[str, tuple[float, int]] = {}  # pod_key -> (timestamp, blast_radius)
@@ -139,25 +146,34 @@ class GraphitiMCPClient:
             logger.debug("Graphiti MCP request failed: %s", e)
             return None
 
-    def search_nodes(self, query: str, limit: int = 100) -> Optional[dict]:
+    def search_nodes(self, query: str, limit: int = 100,
+                     group_ids: Optional[list[str]] = None) -> Optional[dict]:
         """Search for nodes in the knowledge graph using the Graphiti MCP API.
         
         Args:
             query: Search query string
             limit: Maximum number of results
+            group_ids: Optional KB group scope. When provided it overrides the
+                client-level default (self.group_ids); otherwise the client
+                default is used. When neither is set, no group_ids argument is
+                sent to the MCP tool.
             
         Returns:
             API response as dict, or None on error
         """
         if not self._ensure_initialized():
             return None
+        arguments = {"query": query, "limit": limit}
+        effective_group_ids = self.group_ids if group_ids is None else group_ids
+        if effective_group_ids:
+            arguments["group_ids"] = effective_group_ids
         return self._post(
             self.url,
             {
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {"name": "search_nodes", "arguments": {"query": query, "limit": limit}},
+                "params": {"name": "search_nodes", "arguments": arguments},
             },
         )
 
@@ -307,13 +323,227 @@ KnowledgeGraphClient = GraphitiMCPClient
 _kg_client: Optional[GraphitiMCPClient] = None
 
 
+def _parse_kb_groups(raw: Optional[str]) -> Optional[list[str]]:
+    """Parse the KB_GROUPS env value into a list of trimmed, non-empty group ids.
+
+    Comma-separated values are trimmed and empty entries dropped. Returns None
+    when the env var is unset/empty or contains no usable entries, so the
+    caller keeps today's behavior of not sending a group_ids argument at all.
+    """
+    if not raw:
+        return None
+    groups = [part.strip() for part in raw.split(",") if part.strip()]
+    return groups or None
+
+
 def get_kg_client() -> Optional[GraphitiMCPClient]:
     """Get the singleton GraphitiMCPClient instance.
 
     Returns None if GRAPHITI_MCP_URL is not set or Graphiti MCP is unreachable on init.
     The client still works — it returns 0 for all queries when Graphiti MCP is down.
+
+    When the KB_GROUPS env var is set (comma-separated KB group ids), it becomes
+    the client's default group scope for blast-radius search queries. When unset,
+    no group_ids argument is sent (previous behavior).
     """
     global _kg_client
     if _kg_client is None:
-        _kg_client = GraphitiMCPClient()
+        _kg_client = GraphitiMCPClient(group_ids=_parse_kb_groups(os.environ.get("KB_GROUPS")))
     return _kg_client
+
+
+# ── Blast-radius resolution: KG-first with a topology fallback (R3-P3T1) ─────
+#
+# Live observation: /posture showed blast_radius=0 for every pod, so the
+# REMEDIATION_BLAST_RADIUS_MAX review gate was idle even though the graph held
+# dependency data. Two gaps caused it:
+#   1. the reconcile loop collapsed the KG answer to a bare int and defaulted
+#      to 0 on *any* failure — "no dependents" and "no data" were
+#      indistinguishable, and nothing recorded which one it was;
+#   2. when the KG was unreachable there was no second source, so the impact
+#      signal silently vanished from the risk score.
+#
+# resolve_blast_radius() closes both: a nonzero KG answer always wins (a
+# populated graph is never masked by an estimate), and otherwise a *conservative
+# estimate derived from observed cluster topology* is used and tagged. The
+# fallback only counts relationships the cluster itself proves (same
+# Deployment/ReplicaSet, same node, operator-declared service dependencies) —
+# it never invents edges, and it is not a policy change: the
+# REMEDIATION_BLAST_RADIUS_MAX threshold is untouched.
+
+#: Source tag — value came from the knowledge graph (authoritative).
+SOURCE_KG = "kg"
+#: Source tag — sibling replicas of the same Deployment/ReplicaSet.
+SOURCE_TOPOLOGY_REPLICAS = "topology:replicas"
+#: Source tag — pods co-scheduled on the same node (shared fate).
+SOURCE_TOPOLOGY_SHARED_NODE = "topology:shared_node"
+#: Source tag — operator-declared service dependencies.
+SOURCE_TOPOLOGY_SERVICE_DEPS = "topology:service_dependencies"
+#: Source tag — no KG data and no topology signal (genuine 0).
+SOURCE_NONE = "none"
+
+# Operator-declared service dependencies ("ns/name=count" or "name=count",
+# comma-separated), e.g.
+#   BLAST_RADIUS_KNOWN_DEPENDENCIES="prod/postgres=40,prod/api=12"
+# Only the listed pods/services get a service-dependency contribution: this is
+# the one signal that is *declared* rather than observed, so an unlisted pod
+# contributes nothing instead of inheriting a made-up edge.
+KNOWN_DEPENDENCIES_ENV = "BLAST_RADIUS_KNOWN_DEPENDENCIES"
+
+# Co-tenancy is shared fate, not a dependency edge: it is bounded so a dense
+# node cannot push every pod it hosts into the destructive-gate band on
+# co-tenancy alone. 0 disables the signal.
+TOPOLOGY_SHARED_NODE_MAX = int(os.environ.get("BLAST_RADIUS_SHARED_NODE_MAX", "5"))
+
+
+@dataclass(frozen=True)
+class BlastRadiusResult:
+    """A blast-radius value plus the source that produced it.
+
+    ``source`` is one of the ``SOURCE_*`` tags above (``detail`` carries the
+    human-readable evidence, e.g. ``"deployment replicas=3"``), so a consumer
+    can tell an authoritative graph answer from a topology estimate from a
+    genuine zero. Casts to ``int`` for callers that only need the number.
+    """
+
+    radius: int = 0
+    source: str = SOURCE_NONE
+    detail: str = ""
+
+    def __int__(self) -> int:
+        return self.radius
+
+
+def _parse_known_dependencies(raw: Optional[str]) -> Dict[str, int]:
+    """Parse ``"ns/name=count,name=count"`` into ``{key: dependent count}``.
+
+    Malformed entries (no count, non-numeric, zero/negative count) are dropped
+    rather than guessed at. Keys are matched exactly, so an unlisted pod never
+    inherits a dependency edge.
+    """
+    if not raw:
+        return {}
+    out: Dict[str, int] = {}
+    for part in raw.split(","):
+        entry = part.strip()
+        if not entry or "=" not in entry:
+            continue
+        key, _, count_raw = entry.partition("=")
+        key = key.strip()
+        try:
+            count = int(count_raw.strip())
+        except ValueError:
+            logger.debug("Ignoring malformed blast-radius dependency entry %r", entry)
+            continue
+        if key and count > 0:
+            out[key] = count
+    return out
+
+
+def get_known_service_dependencies() -> Dict[str, int]:
+    """Operator-declared service dependencies from ``BLAST_RADIUS_KNOWN_DEPENDENCIES``.
+
+    Returns an empty mapping when the env var is unset/empty — the fallback then
+    contributes nothing for service dependencies instead of inventing them.
+    """
+    return _parse_known_dependencies(os.environ.get(KNOWN_DEPENDENCIES_ENV))
+
+
+def topology_blast_radius(
+    pod_key: str,
+    *,
+    replicas: int = 0,
+    shared_node_pods: int = 0,
+    known_dependencies: Optional[Dict[str, int]] = None,
+    workload: str = "",
+) -> BlastRadiusResult:
+    """Estimate a blast radius from observed cluster topology only.
+
+    Three conservative signals, each of which must be backed by real cluster
+    data (nothing is inferred from names, namespaces or guesses):
+
+    * ``replicas`` — the owning Deployment/ReplicaSet scale. The pod's sibling
+      replicas (``replicas - 1``) share its fate: an owner-level remediation
+      (rollout restart, scale-down, bad revision) hits all of them.
+    * ``shared_node_pods`` — pods co-scheduled on the same node (the same
+      relationship the KG expresses through ``~pod_node`` edges), bounded by
+      :data:`TOPOLOGY_SHARED_NODE_MAX`.
+    * ``known_dependencies`` — operator-declared dependents of this exact pod
+      key, its bare pod name, or its owning workload (``workload`` — the
+      Deployment name, since pods carry a random suffix).
+
+    The strongest single signal wins so the ``source`` tag describes the number
+    it is attached to. With no signal at all the result is ``(0, "none")`` — a
+    genuine zero, not a fabricated one.
+    """
+    candidates: List[Tuple[int, str, str]] = []
+
+    replicas = int(replicas or 0)
+    if replicas > 1:
+        candidates.append((replicas - 1, SOURCE_TOPOLOGY_REPLICAS,
+                           f"deployment replicas={replicas}"))
+
+    shared = int(shared_node_pods or 0)
+    if shared > 0:
+        if TOPOLOGY_SHARED_NODE_MAX > 0:
+            shared = min(shared, TOPOLOGY_SHARED_NODE_MAX)
+        candidates.append((shared, SOURCE_TOPOLOGY_SHARED_NODE,
+                           f"co-scheduled pods on node={shared}"))
+
+    deps = known_dependencies or {}
+    namespace, _, name = pod_key.partition("/")
+    workload = (workload or "").strip()
+    declared = 0
+    for key in (pod_key, name, workload, f"{namespace}/{workload}" if workload else ""):
+        if key and key in deps:
+            declared = int(deps[key] or 0)
+            break
+    if declared > 0:
+        candidates.append((declared, SOURCE_TOPOLOGY_SERVICE_DEPS,
+                           f"declared dependents={declared}"))
+
+    if not candidates:
+        return BlastRadiusResult(0, SOURCE_NONE, "no kg data and no topology signal")
+    radius, source, detail = max(candidates, key=lambda item: item[0])
+    return BlastRadiusResult(radius, source, detail)
+
+
+def resolve_blast_radius(
+    pod_key: str,
+    kg_client: Optional[GraphitiMCPClient] = None,
+    *,
+    replicas: int = 0,
+    shared_node_pods: int = 0,
+    known_dependencies: Optional[Dict[str, int]] = None,
+    workload: str = "",
+) -> BlastRadiusResult:
+    """Resolve a pod's blast radius: KG first, topology fallback second.
+
+    A nonzero KG answer is authoritative and is returned tagged
+    :data:`SOURCE_KG` — a populated graph is never masked by an estimate. When
+    the KG is unreachable, raises, or reports no dependents, the topology
+    estimate from :func:`topology_blast_radius` is returned with its own tag, so
+    the value is never *silently* 0 while the cluster proves relationships.
+
+    Never raises: an exception from the KG client is logged and treated as
+    "unavailable".
+    """
+    if kg_client is not None:
+        try:
+            radius = int(kg_client.get_blast_radius(pod_key) or 0)
+        except Exception as e:  # noqa: BLE001 - KG must never break the caller
+            logger.debug("KG blast-radius query failed for %s: %s", pod_key, e)
+        else:
+            if radius > 0:
+                return BlastRadiusResult(radius, SOURCE_KG, "knowledge graph")
+            logger.debug(
+                "KG returned no dependents for %s — falling back to cluster topology",
+                pod_key,
+            )
+    return topology_blast_radius(
+        pod_key,
+        replicas=replicas,
+        shared_node_pods=shared_node_pods,
+        known_dependencies=known_dependencies,
+        workload=workload,
+    )

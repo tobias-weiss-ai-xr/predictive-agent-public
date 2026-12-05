@@ -935,6 +935,7 @@ class TestGetRemediationState:
             "verify_enabled", "settling_s", "min_signals", "hold_s",
             "escalate_after", "canary_max_fraction", "revert_enabled",
             "entries", "canary", "pending_outcome_alerts",
+            "deployment_budgets", "budget_holds",
         }
         assert set(state) == expected_keys
 
@@ -990,6 +991,7 @@ class TestGetStats:
             "effective_risk_threshold", "threshold_recalibrations",
             "dry_run", "dedup_window",
             "deduped_actions", "outcomes", "verifications",
+            "deployment_budgets", "budget_holds",
         }
         assert set(stats) == expected
 

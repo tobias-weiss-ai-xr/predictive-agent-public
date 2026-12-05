@@ -32,4 +32,4 @@
 
 - [x] 5.1 ruff clean, mypy clean (40+ source files), full suite green
 - [x] 5.2 `openspec validate` passes; spec delta scenarios all demonstrable
-- [x] 5.3 Commit (e2b2cb5), push origin/main; edge-node sync deferred (host-local runner)
+- [x] 5.3 Commit (e2b2cb5), push origin/main; legion sync deferred (host-local runner)

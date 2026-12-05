@@ -222,3 +222,31 @@ def test_restart_path_resumes_seasonal_warmup_end_to_end(tmp_path, monkeypatch):
                   node_pressure=False)
     assert t2.seasonal_cpu.fitted, "warm-up stitched across restart must fit"
     assert t2.seasonal_cpu.warmup_progress >= 1.0
+
+
+# ── Structured action history (survives operator restarts) ─────────────────
+def test_action_history_roundtrip(tmp_path):
+    store = StateStore(
+        str(tmp_path / "state-model.json"),
+        action_history_file=str(tmp_path / "action-history.json"),
+    )
+    entries = [
+        {"action": "pod_restart", "target": "ns/p1", "outcome": "acted",
+         "timestamp": "2026-12-03T05:39:49+00:00"},
+        {"action": "rollout_restart", "target": "ns/dep", "outcome": "skipped",
+         "timestamp": "2026-12-03T05:40:00+00:00"},
+    ]
+    store.save_action_history(entries)
+    assert store.load_action_history() == entries
+
+
+def test_action_history_missing_or_corrupt_returns_empty(tmp_path):
+    store = StateStore(
+        str(tmp_path / "state-model.json"),
+        action_history_file=str(tmp_path / "action-history.json"),
+    )
+    assert store.load_action_history() == []
+    (tmp_path / "action-history.json").write_text("{not json")
+    assert store.load_action_history() == []
+    (tmp_path / "action-history.json").write_text("{\"not\": \"a list\"}")
+    assert store.load_action_history() == []

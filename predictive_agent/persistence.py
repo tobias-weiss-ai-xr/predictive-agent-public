@@ -4,7 +4,7 @@ import json
 import os
 import threading
 
-from predictive_agent.config import PREDICTIONS_FILE
+from predictive_agent.config import ACTION_HISTORY_FILE, PREDICTIONS_FILE
 from predictive_agent.markov import MarkovChain
 
 
@@ -17,9 +17,11 @@ class StateStore:
     Thread-safe: all save/load operations are guarded by an internal lock.
     """
 
-    def __init__(self, state_model_file, predictions_file=PREDICTIONS_FILE):
+    def __init__(self, state_model_file, predictions_file=PREDICTIONS_FILE,
+                 action_history_file=ACTION_HISTORY_FILE):
         self.state_model_file = state_model_file
         self.predictions_file = predictions_file
+        self.action_history_file = action_history_file
         self._lock = threading.Lock()
 
     def save_markov(self, chain):
@@ -57,6 +59,24 @@ class StateStore:
                     return json.load(f)
             except (json.JSONDecodeError, OSError, ValueError):
                 # Corrupted predictions file; fall back to empty list.
+                return []
+
+    def save_action_history(self, entries):
+        """Persist structured remediation/action history (atomic JSON write)."""
+        with self._lock:
+            self._ensure_dir(self.action_history_file)
+            self._atomic_write(self.action_history_file, entries)
+
+    def load_action_history(self):
+        """Load persisted action history; [] if missing/corrupt or not a list."""
+        with self._lock:
+            if not os.path.exists(self.action_history_file):
+                return []
+            try:
+                with open(self.action_history_file, encoding="utf-8") as f:
+                    value = json.load(f)
+                return value if isinstance(value, list) else []
+            except (json.JSONDecodeError, OSError, ValueError):
                 return []
 
     def _decision_model_file(self):

@@ -1,6 +1,6 @@
 ## Context
 
-The reconcile loop in `main.py` already drives collection → state model (Kalman + Markov) → Bayesian risk → HTTP endpoints, and that pipeline is runtime-agnostic: it operates on whatever workloads are *tracked*. The bug is purely at the discovery boundary. In Docker mode `collector.py` currently filters by `OPERATOR_WATCH_NAMESPACES` — Kubernetes namespace names that do not exist on a plain Docker host — so discovery yields zero containers and the agent is inert (observed live: "0 containers tracked" on example.org).
+The reconcile loop in `main.py` already drives collection → state model (Kalman + Markov) → Bayesian risk → HTTP endpoints, and that pipeline is runtime-agnostic: it operates on whatever workloads are *tracked*. The bug is purely at the discovery boundary. In Docker mode `collector.py` currently filters by `OPERATOR_WATCH_NAMESPACES` — Kubernetes namespace names that do not exist on a plain Docker host — so discovery yields zero containers and the agent is inert (observed live: "0 containers tracked" on contextual-intelligence.org).
 
 The in-progress `get_pod_status_signals()` in `collector.py` (covered by the new `tests/test_pod_status.py`) is the natural base to generalize into container-status signal extraction, since the risk model already consumes that signal shape (wait state, terminated, restart count, …).
 

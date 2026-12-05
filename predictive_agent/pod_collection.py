@@ -380,6 +380,44 @@ def is_stale_failed_replica(pod: dict, rs_json: Optional[dict] = None) -> bool:
     return False
 
 
+def get_pod_deployment(pod: dict, rs_json: Optional[dict] = None) -> Tuple[str, int]:
+    """Resolve the Deployment owning a pod and its replica count.
+
+    Kubernetes ownership is indirect for ReplicaSet-backed pods: a pod's
+    ``metadata.ownerReferences`` points at a ReplicaSet, and the ReplicaSet in
+    turn carries ``ownerReferences`` to the Deployment. The ReplicaSet JSON is
+    already fetched once per reconcile cycle for ghost detection, so this reuses
+    it to resolve the deployment without an extra kubectl call.
+
+    The returned replica count is the ReplicaSet's ``spec.replicas`` (the
+    target scale of the owning Deployment).
+
+    Returns a ``(deployment_name, replicas)`` tuple. When the chain cannot be
+    resolved (not a ReplicaSet pod, missing RS data, or no Deployment owner)
+    the backward-compatible defaults ``("", 1)`` are returned.
+    """
+    meta = pod.get("metadata", {}) or {}
+    rs_name = ""
+    for ref in meta.get("ownerReferences", []) or []:
+        if ref.get("kind") == "ReplicaSet":
+            rs_name = ref.get("name", "")
+            break
+    if not rs_name or not rs_json:
+        return "", 1
+    for rs in rs_json.get("items", []) or []:
+        rs_meta = rs.get("metadata", {}) or {}
+        if rs_meta.get("name") != rs_name:
+            continue
+        replicas = rs.get("spec", {}).get("replicas", 1) or 1
+        for ref in rs_meta.get("ownerReferences", []) or []:
+            if ref.get("kind") == "Deployment":
+                return str(ref.get("name", "")), int(replicas)
+        # ReplicaSet resolved but no Deployment owner (e.g. a standalone RS):
+        # still surface its replica count, keep the deployment name empty.
+        return "", int(replicas)
+    return "", 1
+
+
 def get_node_pressure(node_conditions: dict, node_name: str) -> Tuple[bool, bool]:
     """Check if a node has memory or disk pressure."""
     conds = node_conditions.get(node_name, {})

@@ -1000,7 +1000,7 @@ class TestMutationSurvivorKillers(TestNamedActionSafetyGates):
         item = manager.review_queue[rid]
         assert set(item.keys()) == {
             "id", "signature", "action", "target", "namespace",
-            "tier", "risk_score", "status", "created_at"}
+            "deployment", "tier", "risk_score", "status", "created_at"}
         assert item["status"] == "pending"
         assert item["action"] == "test_action"
 

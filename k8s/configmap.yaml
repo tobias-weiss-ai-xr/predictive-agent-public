@@ -53,11 +53,11 @@ data:
 
   # Alert configuration — Uni Marburg HRZ relay (see predictive_agent/config.py:
   # port 25 unauthenticated; From must resolve or relay rejects 550 5.1.8)
-  ALERT_EMAIL_TO: "alerts@example.com"
-  ALERT_EMAIL_FROM: "alerts@example.com"
+  ALERT_EMAIL_TO: "tobias.weiss@uni-marburg.de"
+  ALERT_EMAIL_FROM: "tobias.weiss@uni-marburg.de"
 
   # SMTP configuration
-  SMTP_HOST: "smtp.example.com"
+  SMTP_HOST: "smtp.uni-marburg.de"
   SMTP_PORT: "25"
 
   # Webhook configuration

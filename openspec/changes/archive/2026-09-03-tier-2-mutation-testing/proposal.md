@@ -30,11 +30,11 @@ the ideal mutation-testing surface before they accrete untested branches.
 - Mutating the full legacy modules (collector, state_model, predictor)
   — separate change; focused pass on the freshly-extracted surface.
 - CI integration of the mutmut job (that lives in the tier-2 CI gates
-  change; here we run it ad hoc on edge-node first).
+  change; here we run it ad hoc on legion first).
 
 ### Risk
 
-- **Timebox**: mutmut on ~1100 lines is ~50–90 min on edge-node (192.0.2.42)
+- **Timebox**: mutmut on ~1100 lines is ~50–90 min on legion (192.168.42.42)
   at the same scale as TaskFleet round 3. We seed the cache so re-runs
   skip covered mutants.
 - **False positives**: fail-open `except: pass` / `# nosec`-style blocks may

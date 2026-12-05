@@ -22,4 +22,4 @@
 ### 5. Completion
 - [x] 5.1 Full suite green at `fail_under = 90`; ruff + mypy clean
 - [x] 5.2 `openspec validate` passes for the change
-- [x] 5.3 Commit, push, sync edge-node (`192.0.2.42`)
+- [x] 5.3 Commit, push, sync legion (`192.168.42.42`)

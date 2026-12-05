@@ -23,6 +23,7 @@ from predictive_agent.remediator import (
     RemediationResult,
 )
 from predictive_agent.server import _context, start_server
+from tests.server_port_helpers import reserve_port_pair
 
 ACTION_NAMES = [
     "pod_restart",
@@ -193,7 +194,8 @@ def test_calibration_endpoint_serves_summary():
     mon.record(0.9, True)
     rem.calibration_monitor = mon
 
-    ports = (18170, 18171)
+    # Ephemeral ports: a fixed pair collides with concurrent runs of the suite.
+    ports = reserve_port_pair()
     srv = start_server(*ports)
     _context.remediation_manager = rem
     try:

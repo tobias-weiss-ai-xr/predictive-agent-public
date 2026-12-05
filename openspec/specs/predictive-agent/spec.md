@@ -65,7 +65,7 @@ The operator persists the Markov transition matrix and prediction tracking to fi
 - **THEN** it reloads the persisted state model and predictions
 
 ### Requirement: Packaging and deployment
-The operator is built as a minimal nix image (Python 3 + kubectl + curl) and deployed either as a Docker Compose service (Zot registry `registry.example.org/predictive-agent:latest`) or as a Kubernetes Deployment with RBAC (ServiceAccount `predictive-agent`).
+The operator is built as a minimal nix image (Python 3 + kubectl + curl) and deployed either as a Docker Compose service (Zot registry `registry.chemie-lernen.org/predictive-agent:latest`) or as a Kubernetes Deployment with RBAC (ServiceAccount `predictive-agent`).
 
 #### Scenario: Docker deployment
 - **WHEN** deployed via the `monitoring_agents` Ansible role

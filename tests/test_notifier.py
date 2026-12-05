@@ -18,9 +18,9 @@ class TestEmailNotifier:
 
     def _make_notifier(self, **kwargs):
         defaults = dict(
-            host="192.0.2.1", port=587, user="", password="",
-            from_addr="predictive-agent@example.local",
-            to_addrs=["user@example.org"], use_tls=True,
+            host="192.168.42.1", port=587, user="", password="",
+            from_addr="predictive-agent@example.com",
+            to_addrs=["tobias@tobias-weiss.org"], use_tls=True,
         )
         defaults.update(kwargs)
         return EmailNotifier(**defaults)
@@ -33,7 +33,7 @@ class TestEmailNotifier:
         notifier = self._make_notifier()
         result = notifier.send("Test Alert", "Body text")
         assert result is True
-        mock_smtp.assert_called_once_with("192.0.2.1", 587, timeout=10)
+        mock_smtp.assert_called_once_with("192.168.42.1", 587, timeout=10)
         server.starttls.assert_called_once()
         # No login when user/password empty
         server.login.assert_not_called()
@@ -44,11 +44,11 @@ class TestEmailNotifier:
         """Test email sending with SMTP auth."""
         server = MagicMock()
         mock_smtp.return_value.__enter__.return_value = server
-        notifier = self._make_notifier(user="user@example.org", password="secret")
+        notifier = self._make_notifier(user="user@tobias-weiss.org", password="secret")
         result = notifier.send("Test", "Body")
         assert result is True
         server.starttls.assert_called_once()
-        server.login.assert_called_once_with("user@example.org", "secret")
+        server.login.assert_called_once_with("user@tobias-weiss.org", "secret")
 
     @patch("predictive_agent.notifier.smtplib.SMTP")
     def test_send_no_tls(self, mock_smtp):
@@ -78,13 +78,13 @@ class TestEmailNotifier:
         server = MagicMock()
         mock_smtp.return_value.__enter__.return_value = server
         notifier = self._make_notifier(
-            to_addrs=["user@example.org", "admin@scs.example"]
+            to_addrs=["tobias@tobias-weiss.org", "admin@scs.example"]
         )
         result = notifier.send("Test", "Body")
         assert result is True
         sendmail_args = server.sendmail.call_args
         recipients = sendmail_args[0][1]
-        assert "user@example.org" in recipients
+        assert "tobias@tobias-weiss.org" in recipients
         assert "admin@scs.example" in recipients
 
     @patch("predictive_agent.notifier.smtplib.SMTP")
@@ -113,11 +113,11 @@ class TestEmailNotifier:
         assert result is False
 
     @patch("predictive_agent.notifier.smtplib.SMTP")
-    def test_default_recipient_is_configured(self, mock_smtp):
-        """Default recipient is alerts@example.com (configured)."""
+    def test_default_recipient_is_tobias(self, mock_smtp):
+        """Default recipient is tobias.weiss@uni-marburg.de (HRZ relay)."""
         notifier = EmailNotifier()
-        assert "alerts@example.com" in notifier.to_addrs
-        assert notifier.host == "smtp.example.com"
+        assert "tobias.weiss@uni-marburg.de" in notifier.to_addrs
+        assert notifier.host == "smtp.uni-marburg.de"
         assert notifier.port == 25
 
     @patch("predictive_agent.notifier.smtplib.SMTP")
@@ -336,9 +336,9 @@ class TestCreateNotifierFromConfig:
 
     def test_defaults(self):
         with patch.dict(os.environ, {
-            "ALERT_EMAIL_TO": "user@example.org",
-            "ALERT_EMAIL_FROM": "predictive-agent@example.local",
-            "SMTP_HOST": "192.0.2.1",
+            "ALERT_EMAIL_TO": "tobias@tobias-weiss.org",
+            "ALERT_EMAIL_FROM": "predictive-agent@example.com",
+            "SMTP_HOST": "192.168.42.1",
             "SMTP_PORT": "587",
             "SMTP_USER": "",
             "SMTP_PASSWORD": "",
@@ -347,23 +347,23 @@ class TestCreateNotifierFromConfig:
             "WEBHOOK_TIMEOUT": "10",
         }):
             manager = create_notifier_from_config()
-            assert manager.email.host == "192.0.2.1"
+            assert manager.email.host == "192.168.42.1"
             assert manager.email.port == 587
-            assert "user@example.org" in manager.email.to_addrs
+            assert "tobias@tobias-weiss.org" in manager.email.to_addrs
             assert manager.email.use_tls is True
             assert manager.webhook.url == ""
 
     def test_multiple_recipients(self):
         with patch.dict(os.environ, {
-            "ALERT_EMAIL_TO": "user@example.org,admin@scs.example",
-            "SMTP_HOST": "192.0.2.1",
+            "ALERT_EMAIL_TO": "tobias@tobias-weiss.org,admin@scs.example",
+            "SMTP_HOST": "192.168.42.1",
             "SMTP_PORT": "587",
             "SMTP_USE_TLS": "true",
             "WEBHOOK_URL": "",
         }):
             manager = create_notifier_from_config()
             assert len(manager.email.to_addrs) == 2
-            assert "user@example.org" in manager.email.to_addrs
+            assert "tobias@tobias-weiss.org" in manager.email.to_addrs
             assert "admin@scs.example" in manager.email.to_addrs
 
     def test_webhook_url(self):
@@ -486,9 +486,9 @@ class TestBuildAlertmanagerPayload:
     def test_extra_labels_merged(self):
         """Test extra labels are merged onto the alert."""
         payload = build_alertmanager_payload(
-            "high_risk", "default/pod-1", 80.0, extra_labels={"node": "edge-node"}
+            "high_risk", "default/pod-1", 80.0, extra_labels={"node": "legion"}
         )
-        assert payload["alerts"][0]["labels"]["node"] == "edge-node"
+        assert payload["alerts"][0]["labels"]["node"] == "legion"
 
     def test_json_serializable(self):
         """Test the payload can be serialized to JSON."""

@@ -583,6 +583,33 @@ def test_remediation_log_get_with_manager_returns_log(ctx):
     assert body["remediation_log"][0]["outcome"] == "acted"
 
 
+def test_actions_get_without_manager_disabled(ctx):
+    status, body = _json(_dispatch("GET", "/actions"))
+    assert status == 200
+    assert body.get("status") == "disabled"
+    assert body.get("actions") == []
+    assert body.get("total") == 0
+
+
+def test_actions_get_with_manager_filters(ctx):
+    ctx.remediation_manager = mock.MagicMock()
+    ctx.remediation_manager.dry_run = False
+    ctx.remediation_manager.get_remediation_log.return_value = [
+        {"action": "pod_restart", "outcome": "acted", "namespace": "openedusuite",
+         "target": "intercom-service-1", "timestamp": "2026-12-03T05:39:49+00:00"},
+        {"action": "rollout_restart", "outcome": "skipped", "namespace": "openedusuite",
+         "target": "intercom-service", "timestamp": "2026-12-03T05:40:00+00:00"},
+    ]
+    status, body = _json(_dispatch(
+        "GET", "/actions?action=pod_restart&outcome=acted&limit=5"
+    ))
+    assert status == 200
+    assert body["status"] == "enabled"
+    assert body["total"] == 1
+    assert body["actions"][0]["target"] == "intercom-service-1"
+    assert body["filters"]["action"] == "pod_restart"
+
+
 # ── GET /plan strategies ────────────────────────────────────────────────────
 def test_plan_get_without_manager_disabled(ctx):
     status, body = _json(_dispatch("GET", "/plan?state=CRITICAL"))
