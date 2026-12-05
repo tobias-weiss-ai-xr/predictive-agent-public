@@ -1,8 +1,10 @@
 """Knowledge graph integration for impact-aware risk scoring.
 
 Queries the Graphiti MCP knowledge graph to determine the blast radius of a pod
-— how many other pods, services, and namespaces depend on it. This feeds into
-the risk scorer to escalate risk for pods with high dependency impact.
+— how many other pods depend on it through seeded service-dependency edges.
+This feeds into the risk scorer to escalate risk for pods with high dependency
+impact. The KG is used additively: its service-dependency count is compared with
+observed cluster topology, and only a larger KG value is treated as authoritative.
 
 Uses the Graphiti MCP REST API (search_nodes endpoint) with Mcp-Session-Id header.
 If Graphiti MCP is unavailable, the client itself returns 0 (graceful
@@ -62,6 +64,8 @@ class GraphitiMCPClient:
         self._node_cache: dict[str, tuple[float, int]] = {}  # node_name -> (timestamp, siblings capped)
         self._snapshot: Optional[dict[str, dict[str, int]]] = None
         self._snapshot_ts = 0.0
+        self._deps_snapshot: Optional[dict[str, int]] = None
+        self._deps_snapshot_ts = 0.0
 
     def _auth_headers(self) -> dict:
         """Authorization headers derived from GRAPHITI_AUTH (empty -> {})."""
@@ -266,6 +270,35 @@ class GraphitiMCPClient:
         self._snapshot_ts = time.time()
         return self._snapshot
 
+    def _dependency_snapshot(self) -> Optional[dict[str, int]]:
+        """Fetch all service-dependency facts once and cache dependent-pod counts.
+
+        Seed edges are ``dependent_pod -[DEPENDS_ON]-> source_deployment`` with
+        fact text ``<dependent_pod> depends on deployment <source_deployment>``.
+        The count per source deployment is the number of dependent pods, which
+        is the additive blast-radius signal the topology does not provide.
+        """
+        if self._deps_snapshot is not None:
+            if time.time() - self._deps_snapshot_ts < BLAST_RADIUS_CACHE_SECONDS:
+                return self._deps_snapshot
+
+        result = self.search_facts("depends on deployment", limit=KG_SNAPSHOT_LIMIT)
+        facts = self._facts_from_result(result)
+        marker = " depends on deployment "
+        sources: dict[str, set[str]] = {}
+        for fact in facts:
+            text = str(fact.get("fact", ""))
+            if marker not in text:
+                continue
+            key = text.split(marker, 1)[1].strip()
+            source_uuid = fact.get("source_node_uuid")
+            if key and source_uuid:
+                sources.setdefault(key, set()).add(source_uuid)
+
+        self._deps_snapshot = {key: len(uuids) for key, uuids in sources.items()}
+        self._deps_snapshot_ts = time.time()
+        return self._deps_snapshot
+
     def _deployment_radius(self, namespace: str, workload: str) -> int:
         """Sibling-pod count for a deployment, cached once per workload."""
         workload = (workload or "").strip()
@@ -326,11 +359,12 @@ class GraphitiMCPClient:
                                     node_name: str = "") -> int:
         """Blast radius from Graphiti relationship facts.
 
-        The seed graph has edges ``pod -[belongs_to]-> deployment`` and
-        ``pod -[runs_on]-> node``. Querying the deployment (``workload``) or
-        the node returns all sibling pods; subtracting the pod itself yields
-        the same fleet-impact signal as the topology fallback, but now sourced
-        from the knowledge graph.
+        The seed graph has topology edges ``pod -[belongs_to]-> deployment`` and
+        ``pod -[runs_on]-> node`` plus additive ``dependent_pod -[DEPENDS_ON]->
+        source_deployment`` edges from the cluster-internal component graph.
+        The topology legs mirror the local fallback; the dependency leg is the
+        only graph data that can add impact not observable from Kubernetes
+        topology. The returned value is the maximum of all three legs.
 
         Returns 0 when Graphiti is unreachable, the graph has no matching
         facts, or no query key is available.
@@ -357,7 +391,12 @@ class GraphitiMCPClient:
         else:
             workload_radius = self._deployment_radius(namespace, workload)
             node_radius = self._node_radius(node_name)
-        radius = max(workload_radius, node_radius)
+        dependency_radius = 0
+        if workload_key:
+            dependencies = self._dependency_snapshot()
+            if dependencies is not None:
+                dependency_radius = dependencies.get(workload_key, 0)
+        radius = max(workload_radius, node_radius, dependency_radius)
         self._facts_cache[cache_key] = (time.time(), radius)
         return radius
     def get_blast_radius(self, pod_key: str) -> int:
@@ -497,6 +536,8 @@ class GraphitiMCPClient:
         self._node_cache.clear()
         self._snapshot = None
         self._snapshot_ts = 0.0
+        self._deps_snapshot = None
+        self._deps_snapshot_ts = 0.0
 
 
 # Backward compatibility alias
@@ -703,17 +744,24 @@ def resolve_blast_radius(
     workload: str = "",
     node_name: str = "",
 ) -> BlastRadiusResult:
-    """Resolve a pod's blast radius: KG first, topology fallback second.
+    """Resolve a pod's blast radius: additive KG dependency first, topology second.
 
-    A nonzero KG answer is authoritative and is returned tagged
-    :data:`SOURCE_KG` — a populated graph is never masked by an estimate. When
-    the KG is unreachable, raises, or reports no dependents, the topology
-    estimate from :func:`topology_blast_radius` is returned with its own tag, so
-    the value is never *silently* 0 while the cluster proves relationships.
+    The graph's topology legs duplicate the local fallback, so they are not
+    treated as authoritative by themselves. A KG value larger than the observed
+    topology estimate is returned tagged :data:`SOURCE_KG`; otherwise the
+    topology estimate wins with its own tag. This keeps the graph additive and
+    avoids labelling an equal duplicative value as KG-derived.
 
     Never raises: an exception from the KG client is logged and treated as
     "unavailable".
     """
+    fallback = topology_blast_radius(
+        pod_key,
+        replicas=replicas,
+        shared_node_pods=shared_node_pods,
+        known_dependencies=known_dependencies,
+        workload=workload,
+    )
     if kg_client is not None:
         try:
             if hasattr(kg_client, "get_blast_radius_from_facts"):
@@ -725,16 +773,10 @@ def resolve_blast_radius(
         except Exception as e:  # noqa: BLE001 - KG must never break the caller
             logger.debug("KG blast-radius query failed for %s: %s", pod_key, e)
         else:
-            if radius > 0:
-                return BlastRadiusResult(radius, SOURCE_KG, "knowledge graph")
+            if radius > fallback.radius:
+                return BlastRadiusResult(radius, SOURCE_KG, "knowledge graph dependency")
             logger.debug(
-                "KG returned no dependents for %s — falling back to cluster topology",
-                pod_key,
+                "KG radius %s is not additive beyond topology %s for %s",
+                radius, fallback.radius, pod_key,
             )
-    return topology_blast_radius(
-        pod_key,
-        replicas=replicas,
-        shared_node_pods=shared_node_pods,
-        known_dependencies=known_dependencies,
-        workload=workload,
-    )
+    return fallback

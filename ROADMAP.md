@@ -441,9 +441,9 @@ The v4.4.3 roll closes the R4 follow-ups:
   remain env-driven; a live Graphiti endpoint is still absent from this
   cluster, so `predictive_agent_kg_available` remains 0 until one is wired.
 
-## Hardening roll R6 (v4.4.6) — cluster-internal KG integration
+## Hardening roll R6 (v4.4.7) — cluster-internal KG integration
 
-The v4.4.6 roll connects predictive-agent to the cluster-internal knowledge
+The v4.4.7 roll connects predictive-agent to the cluster-internal knowledge
 graph from `openEduSuite-meta` / `openEduSuite-hrz`, without the private
 `opendesk-knowledge` graph:
 
@@ -468,3 +468,8 @@ graph from `openEduSuite-meta` / `openEduSuite-hrz`, without the private
 - **R6-T6 — Topology snapshot.** Two broad `search_memory_facts` calls fetch all
   deployment/node facts and build the workload/node radius map once per cache
   window, instead of one call per workload or node.
+- **R6-T7 — Additive service dependencies.** The seed CronJob adds
+  `dependent_pod -[DEPENDS_ON]-> source_deployment` edges from the
+  cluster-internal component graph. Blast radius counts dependent pods and is
+  treated as KG-authoritative only when it exceeds the observed topology
+  estimate.

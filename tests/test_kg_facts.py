@@ -182,3 +182,40 @@ def test_topology_snapshot_uses_two_broad_queries():
     ) == 2
     assert calls.count("belongs to deployment") == 1
     assert calls.count("runs on node") == 1
+
+
+def test_dependency_snapshot_adds_service_dependents():
+    facts = {
+        "depends on deployment": [
+            {"source_node_uuid": "dep-a", "fact": "openedusuite/dep-a depends on deployment openedusuite/keycloak"},
+            {"source_node_uuid": "dep-b", "fact": "openedusuite/dep-b depends on deployment openedusuite/keycloak"},
+        ]
+    }
+    client = _client(facts)
+    assert client.get_blast_radius_from_facts(
+        "openedusuite/keycloak-abc", workload="keycloak"
+    ) == 2
+
+
+def test_dependency_snapshot_is_cached_and_queried_once():
+    facts = {
+        "depends on deployment": [
+            {"source_node_uuid": "dep-a", "fact": "openedusuite/dep-a depends on deployment openedusuite/keycloak"},
+            {"source_node_uuid": "dep-b", "fact": "openedusuite/dep-b depends on deployment openedusuite/keycloak"},
+        ]
+    }
+    client = _client(facts)
+    calls = []
+    original = client.search_facts
+    def counting(query, limit=100, group_ids=None):
+        calls.append(query)
+        return original(query, limit=limit, group_ids=group_ids)
+    client.search_facts = counting
+
+    assert client.get_blast_radius_from_facts(
+        "openedusuite/keycloak-a", workload="keycloak"
+    ) == 2
+    assert client.get_blast_radius_from_facts(
+        "openedusuite/keycloak-b", workload="keycloak"
+    ) == 2
+    assert calls.count("depends on deployment") == 1

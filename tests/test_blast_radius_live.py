@@ -474,3 +474,13 @@ def test_risk_tiers_are_unchanged():
     assert _risk_with_blast(11) > _risk_with_blast(10)
     assert _risk_with_blast(20) == pytest.approx(_risk_with_blast(11))
     assert _risk_with_blast(21) > _risk_with_blast(20)
+
+
+def test_kg_equal_to_topology_is_not_tagged_kg():
+    """Graph topology duplicates local topology; only larger KG values win."""
+    kg = _FakeKG(radius=3)
+    resolved = kg_integration.resolve_blast_radius(
+        "default/api-abc1", kg, replicas=4
+    )
+    assert resolved.radius == 3
+    assert resolved.source == kg_integration.SOURCE_TOPOLOGY_REPLICAS
