@@ -75,6 +75,13 @@ def initialize_components(runtime: str, hooks: BootstrapHooks) -> ComponentSet:
         )
     else:
         state_backup = None
+    if state_backup is not None:
+        try:
+            initial = state_backup.maybe_backup(force=True)
+            if initial:
+                logger.info("Initial state backup uploaded %d files", len(initial))
+        except Exception as e:  # noqa: BLE001 - startup must not fail on backup errors
+            logger.warning("Initial state backup failed: %s", e)
 
     # Load persisted state
     try:
