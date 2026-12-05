@@ -137,6 +137,7 @@ class ReconcileContext:
     record_collection_failure: Callable[[], None]
     # Optional AlertWatch feed (Alertmanager/Prometheus correlation). None when
     # disabled — the per-pod loop and ceph drain guard on it.
+    state_backup: Any = None
     alert_feed: Any = None
     # Optional LokiLogFeed (LogQL error sweep). None when disabled — the
     # per-pod loop and decision_context surface guard on it.
@@ -1737,6 +1738,16 @@ def persist_state(ctx: ReconcileContext, state_saves: int) -> int:
                 ctx.state_store.save_action_history(action_history)
                 # Keep the in-memory log bounded too, not only the file.
                 ctx.remediation_manager.context.remediation_log = action_history
+                if ctx.state_backup is not None:
+                    try:
+                        backup = ctx.state_backup.maybe_backup()
+                        if backup:
+                            logger.info("State backup result: %s", json.dumps(backup))
+                    except Exception as e:  # noqa: BLE001 - backup must not break reconcile
+                        logger.error("State backup failed: %s", e)
+                        _get_self_health(ctx)[0].report(
+                            "persistence", "state backup failed", str(e),
+                        )
                 # Persist per-deployment pod_restart budget usage/holds so the
                 # bounded-restart policy survives restarts and redeploys.
                 ctx.state_store.save_remediation_budget({

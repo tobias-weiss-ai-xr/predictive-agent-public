@@ -7,7 +7,7 @@ from typing import Optional
 # ─── Core ────────────────────────────────────────────────────────────────────
 OPERATOR_NAME = os.environ.get("OPERATOR_NAME", "predictive-agent")
 OPERATOR_NAMESPACE = os.environ.get("OPERATOR_NAMESPACE", "predictive-agent")
-OPERATOR_VERSION = os.environ.get("OPERATOR_VERSION", "4.4.1")
+OPERATOR_VERSION = os.environ.get("OPERATOR_VERSION", "4.4.2")
 WATCH_NAMESPACES = os.environ.get(
     "OPERATOR_WATCH_NAMESPACES", "openedusuite,default,llm"
 ).split(",")
@@ -67,6 +67,20 @@ ACTION_HISTORY_FILE = os.environ.get(
     "ACTION_HISTORY_FILE", "/var/lib/predictive-agent/action-history.json"
 )
 ACTION_HISTORY_MAX = int(os.environ.get("ACTION_HISTORY_MAX", "1000"))
+
+# ── R4: external state backup to the k8up SeaweedFS S3 backend ───────────
+# The operator PV is RWO and permanently mounted, so k8up cannot snapshot it.
+# Instead the operator uploads its small, bounded state files to S3 itself.
+STATE_BACKUP_ENABLED = os.environ.get("STATE_BACKUP_ENABLED", "false").lower() == "true"
+STATE_BACKUP_S3_ENDPOINT = os.environ.get(
+    "STATE_BACKUP_S3_ENDPOINT", "http://seaweedfs-s3.backup.svc.cluster.local:8333"
+)
+STATE_BACKUP_S3_BUCKET = os.environ.get("STATE_BACKUP_S3_BUCKET", "k8up-backups-v2")
+STATE_BACKUP_S3_PREFIX = os.environ.get("STATE_BACKUP_S3_PREFIX", "predictive-agent/state")
+STATE_BACKUP_S3_ACCESS_KEY = os.environ.get("STATE_BACKUP_S3_ACCESS_KEY", "")
+STATE_BACKUP_S3_SECRET_KEY = os.environ.get("STATE_BACKUP_S3_SECRET_KEY", "")
+STATE_BACKUP_INTERVAL_S = int(os.environ.get("STATE_BACKUP_INTERVAL_S", "3600"))
+
 
 # ─── HTTP ────────────────────────────────────────────────────────────────────
 HEALTH_PORT = int(

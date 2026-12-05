@@ -423,3 +423,20 @@ The v4.4.1 roll adds durable restart-budget state and blast-radius provenance:
 
 The logging-sidecar policy remains an audit warning because the operator logs
 directly to stdout; that is a policy exception, not a rollout blocker.
+
+## Hardening roll R5 (v4.4.2)
+
+The v4.4.2 roll closes the R4 follow-ups:
+
+- **R5-T1 — External state backup.** The operator uploads its bounded state
+  files (`state-model.json`, `action-history.json`, `predictions.json`,
+  `seasonal-state.json`, `decision_model.json`, `q_table.json`,
+  `remediation-budget.json`) to the k8up SeaweedFS S3 backend via stdlib
+  AWS Signature V4. The PVC remains RWO and k8up-excluded.
+- **R5-T2 — Logging sidecar.** The operator pod carries a real Promtail
+  sidecar that tails the Kubernetes log file for the `operator` container
+  and pushes it to the Loki forwarder. This satisfies the Kyverno
+  `zki-require-sidecar-logging` audit policy.
+- **R5-T3 — Configurable KG endpoint.** `GRAPHITI_MCP_URL` / `GRAPHITI_AUTH`
+  remain env-driven; a live Graphiti endpoint is still absent from this
+  cluster, so `predictive_agent_kg_available` remains 0 until one is wired.

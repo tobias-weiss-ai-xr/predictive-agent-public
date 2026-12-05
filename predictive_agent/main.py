@@ -86,6 +86,7 @@ _model_decay_counter = 0  # reconciles since last continual-learning decay (#10)
 _last_plan_notify: dict = {}  # pod_key -> (action_signature, timestamp) for plan alerts
 _last_autonomy_notify: dict = {}  # pod_key -> (kind, timestamp) for P6 autonomy alerts
 _kg_client = None
+_state_backup = None
 _backtester = None
 _policy_engine = None
 _llm_analyzer = None
@@ -204,6 +205,7 @@ def _build_context() -> "phases.ReconcileContext":
         policy_engine=_policy_engine,
         llm_analyzer=_llm_analyzer,
         kg_client=_kg_client,
+        state_backup=_state_backup,
         backtester=_backtester,
         llm_analysis_cache=_llm_analysis_cache,
         llm_in_flight=_llm_in_flight,
@@ -507,6 +509,7 @@ def main() -> None:
     _remediation_manager = components.remediation_manager
     _notifier = components.notifier
     _kg_client = components.kg_client
+    _state_backup = components.state_backup
     _backtester = components.backtester
     _policy_engine = components.policy_engine
 

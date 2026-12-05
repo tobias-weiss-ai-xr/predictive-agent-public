@@ -21,6 +21,7 @@ from predictive_agent.actions import (
     RightSizeAction,
     RolloutRestartAction,
 )
+from predictive_agent.state_backup import StateBackup
 
 logger = logging.getLogger("predictive-agent")
 
@@ -54,6 +55,7 @@ class ComponentSet:
     backtester: Any
     policy_engine: Optional[Any]
     llm_analyzer: Optional[Any]
+    state_backup: Optional[Any]
 
 
 def initialize_components(runtime: str, hooks: BootstrapHooks) -> ComponentSet:
@@ -65,6 +67,14 @@ def initialize_components(runtime: str, hooks: BootstrapHooks) -> ComponentSet:
         state_model_file=config.STATE_MODEL_FILE,
         predictions_file=config.PREDICTIONS_FILE,
     )
+    if config.STATE_BACKUP_ENABLED:
+        state_backup = StateBackup()
+        logger.info(
+            "State backup enabled: endpoint=%s bucket=%s interval=%ds",
+            state_backup.endpoint, state_backup.bucket, state_backup.interval_s,
+        )
+    else:
+        state_backup = None
 
     # Load persisted state
     try:
@@ -246,6 +256,7 @@ def initialize_components(runtime: str, hooks: BootstrapHooks) -> ComponentSet:
         backtester=backtester,
         policy_engine=policy_engine,
         llm_analyzer=llm_analyzer,
+        state_backup=state_backup,
     )
 
 
