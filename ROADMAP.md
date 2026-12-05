@@ -441,9 +441,9 @@ The v4.4.3 roll closes the R4 follow-ups:
   remain env-driven; a live Graphiti endpoint is still absent from this
   cluster, so `predictive_agent_kg_available` remains 0 until one is wired.
 
-## Hardening roll R6 (v4.4.4) — cluster-internal KG integration
+## Hardening roll R6 (v4.4.5) — cluster-internal KG integration
 
-The v4.4.4 roll connects predictive-agent to the cluster-internal knowledge
+The v4.4.5 roll connects predictive-agent to the cluster-internal knowledge
 graph from `openEduSuite-meta` / `openEduSuite-hrz`, without the private
 `opendesk-knowledge` graph:
 
@@ -461,3 +461,7 @@ graph from `openEduSuite-meta` / `openEduSuite-hrz`, without the private
 - **R6-T4 — Cluster graph seed.** A CronJob rebuilds the pod/deployment/node
   graph from live Kubernetes pods and writes it to FalkorDB. It uses the
   cluster-internal graph materials, not the private graph.
+- **R6-T5 — Aggregate KG blast-radius queries.** Deployment and node sibling
+  radii are cached per workload/node, so a reconcile cycle queries each
+  deployment/node once instead of once per pod. Fulltext search results are
+  filtered to the exact deployment/node edge text before counting.

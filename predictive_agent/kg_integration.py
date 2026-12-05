@@ -57,6 +57,8 @@ class GraphitiMCPClient:
         self._initialized = False
         self._cache: dict[str, tuple[float, int]] = {}  # pod_key -> (timestamp, blast_radius) for legacy node queries
         self._facts_cache: dict[tuple[str, str, str], tuple[float, int]] = {}  # (pod_key, workload, node_name) -> (timestamp, blast_radius)
+        self._deployment_cache: dict[tuple[str, str], tuple[float, int]] = {}  # (namespace, workload) -> (timestamp, siblings)
+        self._node_cache: dict[str, tuple[float, int]] = {}  # node_name -> (timestamp, siblings capped)
 
     def _auth_headers(self) -> dict:
         """Authorization headers derived from GRAPHITI_AUTH (empty -> {})."""
@@ -220,6 +222,62 @@ class GraphitiMCPClient:
                 facts = data.get("facts", [])
         return [fact for fact in facts if isinstance(fact, dict)]
 
+    def _deployment_radius(self, namespace: str, workload: str) -> int:
+        """Sibling-pod count for a deployment, cached once per workload."""
+        workload = (workload or "").strip()
+        if not workload:
+            return 0
+        key = (namespace, workload)
+        cached = self._deployment_cache.get(key)
+        if cached is not None:
+            ts, radius = cached
+            if time.time() - ts < BLAST_RADIUS_CACHE_SECONDS:
+                return radius
+
+        result = self.search_facts(workload)
+        facts = self._facts_from_result(result)
+        suffix = f"belongs to deployment {namespace}/{workload}"
+        source_uuids = set()
+        for fact in facts:
+            text = str(fact.get("fact", ""))
+            # Test fixtures may omit fact; production edges always carry it.
+            if text and suffix not in text:
+                continue
+            source_uuid = fact.get("source_node_uuid")
+            if source_uuid:
+                source_uuids.add(source_uuid)
+        radius = max(0, len(source_uuids) - 1)
+        self._deployment_cache[key] = (time.time(), radius)
+        return radius
+
+    def _node_radius(self, node_name: str) -> int:
+        """Co-tenancy count for a node, cached once per node and capped."""
+        node_name = (node_name or "").strip()
+        if not node_name:
+            return 0
+        cached = self._node_cache.get(node_name)
+        if cached is not None:
+            ts, radius = cached
+            if time.time() - ts < BLAST_RADIUS_CACHE_SECONDS:
+                return radius
+
+        result = self.search_facts(node_name)
+        facts = self._facts_from_result(result)
+        suffix = f"runs on node {node_name}"
+        source_uuids = set()
+        for fact in facts:
+            text = str(fact.get("fact", ""))
+            if text and suffix not in text:
+                continue
+            source_uuid = fact.get("source_node_uuid")
+            if source_uuid:
+                source_uuids.add(source_uuid)
+        radius = max(0, len(source_uuids) - 1)
+        if TOPOLOGY_SHARED_NODE_MAX > 0:
+            radius = min(radius, TOPOLOGY_SHARED_NODE_MAX)
+        self._node_cache[node_name] = (time.time(), radius)
+        return radius
+
     def get_blast_radius_from_facts(self, pod_key: str, *, workload: str = "",
                                     node_name: str = "") -> int:
         """Blast radius from Graphiti relationship facts.
@@ -241,37 +299,9 @@ class GraphitiMCPClient:
                 return radius
 
         namespace, _, _ = pod_key.partition("/")
-        counts: List[int] = []
-        # Node co-tenancy is capped like the topology fallback: every pod on a
-        # busy node would otherwise be escalated as a fleet-wide risk.
-        # Graphiti's fact search is not an exact match, so filter to the
-        # intended edge text before counting sibling pods.
-        expected = (
-            (node_name, f"runs on node {node_name}", TOPOLOGY_SHARED_NODE_MAX),
-            (workload, f"belongs to deployment {namespace}/{workload}", 0),
-        )
-        for query, suffix, cap in expected:
-            query = (query or "").strip()
-            if not query:
-                continue
-            result = self.search_facts(query)
-            facts = self._facts_from_result(result)
-            source_uuids = set()
-            for fact in facts:
-                text = str(fact.get("fact", ""))
-                # Test fixtures may omit fact; production edges always carry it.
-                if text and suffix not in text:
-                    continue
-                source_uuid = fact.get("source_node_uuid")
-                if source_uuid:
-                    source_uuids.add(source_uuid)
-            if source_uuids:
-                radius = max(0, len(source_uuids) - 1)
-                if cap > 0:
-                    radius = min(radius, cap)
-                counts.append(radius)
-
-        radius = max(counts) if counts else 0
+        workload_radius = self._deployment_radius(namespace, workload)
+        node_radius = self._node_radius(node_name)
+        radius = max(workload_radius, node_radius)
         self._facts_cache[cache_key] = (time.time(), radius)
         return radius
     def get_blast_radius(self, pod_key: str) -> int:
@@ -407,6 +437,8 @@ class GraphitiMCPClient:
         """Clear the blast radius cache."""
         self._cache.clear()
         self._facts_cache.clear()
+        self._deployment_cache.clear()
+        self._node_cache.clear()
 
 
 # Backward compatibility alias

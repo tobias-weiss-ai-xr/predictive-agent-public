@@ -67,7 +67,7 @@ COPY nix/predictive-agent-files/healthcheck.sh /opt/predictive-agent/healthcheck
 RUN chmod +x /opt/predictive-agent/entrypoint.sh /opt/predictive-agent/healthcheck.sh
 
 ENV PYTHONPATH=/opt/predictive-agent \
-    OPERATOR_VERSION=4.4.4 \
+    OPERATOR_VERSION=4.4.5 \
     OPERATOR_RUNTIME=kubectl \
     COLLECTOR_MODE=kubectl \
     DOCKER_SOCKET=/var/run/docker.sock \
