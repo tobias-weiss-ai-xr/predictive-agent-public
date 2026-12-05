@@ -379,17 +379,13 @@ class GraphitiMCPClient:
         return pod_count
 
     def health(self) -> bool:
-        """Check if Graphiti MCP is reachable."""
-        try:
-            req = urllib.request.Request(
-                f"{self.url}/health",
-                headers={"Mcp-Session-Id": self._session_id},
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=2) as resp:
-                return resp.status == 200
-        except (urllib.error.URLError, OSError):
-            return False
+        """Check whether the Graphiti MCP endpoint completes the MCP handshake.
+
+        The combined Graphiti/FalkorDB service does not expose a ``/health``
+        route, so a GET probe reports unavailable even when MCP works. The
+        Streamable-HTTP initialize handshake is the correct liveness check.
+        """
+        return self._ensure_initialized()
 
     def clear_cache(self) -> None:
         """Clear the blast radius cache."""
